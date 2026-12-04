@@ -55,35 +55,61 @@ void main() {
   gl_FragColor = vec4(vColor, a * vAlpha * uOpacity);
 }`;
 
-// Luces (guirnaldas, estrellas, luna): aditivas, con brillo
+// Luces (esferas del árbol, guirnalda, estrella, cielo): aditivas, con brillo
+// aIdx >= 0: esfera con persecución al ritmo · -1: cuenta dorada · -2: estrella · -3: aura · <= -100: cielo
 const LIGHT_VERT = /* glsl */ `
 attribute float aSize;
 attribute float aPal;
 attribute float aIdx;
+attribute float aBright;
 attribute vec3 aRand;
 uniform float uTime;
 uniform float uPixelRatio;
 uniform vec3 uP0;
 uniform vec3 uP1;
 uniform vec3 uP2;
-uniform vec3 uWarm;
 uniform float uBeatIndex;
 uniform float uBeatFrac;
 uniform float uPlaying;
-uniform float uTwinkle;
+uniform float uEnergy;
 varying vec3 vColor;
 varying float vAlpha;
+vec3 palette(float p) {
+  if (p < 0.5) return uP0;
+  if (p < 1.5) return uP1;
+  if (p < 2.5) return uP2;
+  if (p < 3.5) return vec3(1.0, 0.9, 0.66);  // blanco cálido
+  if (p < 4.5) return vec3(1.0, 0.82, 0.35);  // estrella
+  if (p < 5.5) return vec3(0.95, 0.72, 0.32); // cuentas doradas
+  if (p < 6.5) return vec3(1.0, 0.25, 0.25);  // rojo
+  if (p < 7.5) return vec3(0.3, 1.0, 0.45);   // verde
+  if (p < 8.5) return vec3(0.3, 0.75, 1.0);   // azul
+  return vec3(1.0, 0.45, 0.85);               // rosa
+}
 void main() {
   vec4 mv = modelViewMatrix * vec4(position, 1.0);
   gl_Position = projectionMatrix * mv;
-  vec3 col = aPal < 0.5 ? uP0 : aPal < 1.5 ? uP1 : aPal < 2.5 ? uP2 : uWarm;
-  float tw = 0.65 + uTwinkle * 0.35 * sin(uTime * (1.0 + aRand.x * 2.0) + aRand.y * 40.0);
-  // Persecución de luces al ritmo
-  float chase = mod(aIdx - uBeatIndex, 3.0) < 0.5 ? exp(-uBeatFrac * 4.0) * uPlaying : 0.0;
-  float b = tw + chase * 1.2;
-  gl_PointSize = aSize * uPixelRatio * (300.0 / -mv.z) * (0.8 + chase * 0.7);
-  vColor = col * b;
-  vAlpha = clamp(b, 0.0, 1.0);
+  float pulse = exp(-uBeatFrac * 4.0) * uPlaying;
+  float tw = 0.7 + 0.3 * sin(uTime * (1.0 + aRand.x * 2.5) + aRand.y * 40.0);
+  float b = tw;
+  float sz = 1.0;
+  if (aIdx >= 0.0) {
+    // persecución: un tercio de las esferas se enciende en cada beat
+    float on = mod(aIdx - uBeatIndex, 3.0) < 0.5 ? 1.0 : 0.0;
+    b = 0.55 + 0.3 * tw + on * pulse * (0.9 + uEnergy);
+    sz = 1.0 + on * pulse * 0.8;
+  } else if (aIdx > -1.5) {
+    b = 0.6 + 0.4 * tw + pulse * 0.35;
+  } else if (aIdx > -2.5) {
+    b = 1.0 + pulse * (0.8 + uEnergy);
+    sz = 1.0 + pulse * 0.45;
+  } else if (aIdx > -3.5) {
+    b = 0.45 + pulse * 0.6;
+    sz = 1.0 + pulse * 0.25;
+  }
+  gl_PointSize = aSize * sz * uPixelRatio * (300.0 / -mv.z);
+  vColor = palette(aPal) * b * aBright;
+  vAlpha = clamp(b * aBright, 0.0, 1.0);
 }`;
 
 const LIGHT_FRAG = /* glsl */ `
@@ -183,12 +209,14 @@ class Dots {
 }
 
 // Sombreado horneado: la cara iluminada brilla más, da volumen a los puntos
-function shade(base: THREE.Color, normal: THREE.Vector3, amb = 0.42) {
-  const k = amb + (1 - amb) * Math.max(0, normal.dot(LIGHT_DIR));
+type Shader = (c: THREE.Color, n: THREE.Vector3, amb?: number) => THREE.Color;
+
+function shade(base: THREE.Color, normal: THREE.Vector3, amb = 0.42, L = LIGHT_DIR) {
+  const k = amb + (1 - amb) * Math.max(0, normal.dot(L));
   return base.clone().multiplyScalar(k);
 }
 
-function sphere(d: Dots, center: THREE.Vector3, r: number, n: number, base: THREE.Color, size: number, vary = 0.08) {
+function sphere(d: Dots, center: THREE.Vector3, r: number, n: number, base: THREE.Color, size: number, sh: Shader = shade, vary = 0.08) {
   const golden = Math.PI * (3 - Math.sqrt(5));
   for (let i = 0; i < n; i++) {
     const y = 1 - (i / (n - 1)) * 2;
@@ -197,7 +225,7 @@ function sphere(d: Dots, center: THREE.Vector3, r: number, n: number, base: THRE
     const nrm = new THREE.Vector3(Math.cos(th) * rad, y, Math.sin(th) * rad);
     const rr = r * (1 - Math.random() * 0.05);
     const c = base.clone().offsetHSL(0, 0, (Math.random() - 0.5) * vary);
-    d.add(tmpV.copy(nrm).multiplyScalar(rr).add(center), shade(c, nrm), size * (0.8 + Math.random() * 0.45));
+    d.add(tmpV.copy(nrm).multiplyScalar(rr).add(center), sh(c, nrm), size * (0.8 + Math.random() * 0.45));
   }
 }
 
@@ -334,10 +362,41 @@ function idlePose(t: number): Pose {
 }
 
 /* ------------------------------------------------------------------ */
-/*  Escena                                                             */
+/*  Escena: ver createScene más abajo                                  */
+/* ------------------------------------------------------------------ */
 /* ------------------------------------------------------------------ */
 
-export type SceneHandle = { dispose: () => void; getStyle: () => number };
+export type SceneHandle = { dispose: () => void };
+
+type Accessory = "tophat" | "beanie" | "none";
+
+type SnowmanOpts = {
+  pos: THREE.Vector3;
+  scale: number;
+  balls: 2 | 3;
+  accessory: Accessory;
+  scarf: boolean;
+  arms: boolean;
+  faceMix: number; // 0 = mira a la cámara, 1 = mira al árbol
+};
+
+type Snowman = {
+  base: THREE.Group;
+  dancer: THREE.Group;
+  torso: THREE.Group;
+  head: THREE.Group;
+  armL: THREE.Group | null;
+  armR: THREE.Group | null;
+  hat: THREE.Group | null;
+  eyes: THREE.Points[];
+  scatter: { value: number };
+  tints: { scarfA?: THREE.IUniform; scarfB?: THREE.IUniform; band?: THREE.IUniform };
+  blinkAt: number;
+  hatY: number;
+};
+
+const TREE_TOP = 7.1;
+const WARM = new THREE.Color("#ffd9a0");
 
 export function createScene(container: HTMLElement, onSky: (top: string, bottom: string) => void): SceneHandle {
   const renderer = new THREE.WebGLRenderer({ antialias: false, alpha: true, powerPreference: "high-performance" });
@@ -348,189 +407,458 @@ export function createScene(container: HTMLElement, onSky: (top: string, bottom:
 
   const scene = new THREE.Scene();
   const camera = new THREE.PerspectiveCamera(40, 1, 0.1, 200);
+  scene.add(camera); // el cielo cuelga de la cámara
 
-  const shared = {
-    uTime: { value: 0 },
-    uPixelRatio: { value: dpr },
-    uGlow: { value: 0 },
-  };
-  const scatter = { value: 1 };
-
+  const shared = { uTime: { value: 0 }, uPixelRatio: { value: dpr }, uGlow: { value: 0 } };
   const C = (hex: string) => new THREE.Color(hex);
   const snowWhite = C("#f4f8ff");
   const coal = C("#0b0e1a");
 
-  /* ---------- Muñeco ---------- */
-  const root = new THREE.Group();
-  const torso = new THREE.Group();
-  const head = new THREE.Group();
-  const armL = new THREE.Group();
-  const armR = new THREE.Group();
-  const hat = new THREE.Group();
-  root.add(torso);
-  torso.position.set(0, 1.85, 0);
-  torso.add(head);
-  head.position.set(0, 1.12, 0);
-  head.add(hat);
-  torso.add(armL, armR);
-  armR.position.set(0.6, 0.78, 0);
-  armL.position.set(-0.6, 0.78, 0);
-  armL.scale.x = -1;
-  scene.add(root);
+  // Posición base de la cámara: alta y hacia la derecha, como la ilustración
+  const CAM_AZ = 0.42;
+  const CAM_EL = 0.36;
+  const camDirH = new THREE.Vector3(Math.sin(CAM_AZ), 0, Math.cos(CAM_AZ));
 
-  const materials: THREE.ShaderMaterial[] = [];
-  const track = <T extends { pts: THREE.Points }>(o: T) => {
-    materials.push(o.pts.material as THREE.ShaderMaterial);
-    return o;
-  };
+  /* ---------- Fábrica de muñecos ---------- */
+  const makeSnowman = (o: SnowmanOpts): Snowman => {
+    const scatter = { value: 1 };
+    const base = new THREE.Group();
+    const dancer = new THREE.Group();
+    base.add(dancer);
+    base.position.copy(o.pos);
+    base.scale.setScalar(o.scale);
 
-  // Cuerpo
-  const body = new Dots();
-  sphere(body, new THREE.Vector3(0, 1, 0), 1.0, 2600, snowWhite, 0.11);
-  root.add(track(makeSolid(body, shared, { scatter })).pts);
+    // Orientación: entre la cámara y el árbol
+    const toCam = Math.atan2(camDirH.x * 30 - o.pos.x, camDirH.z * 30 - o.pos.z);
+    const toTree = Math.atan2(-o.pos.x, -o.pos.z);
+    let dA = toTree - toCam;
+    dA = Math.atan2(Math.sin(dA), Math.cos(dA));
+    const facing = toCam + dA * o.faceMix;
+    base.rotation.y = facing;
 
-  const mid = new Dots();
-  sphere(mid, new THREE.Vector3(0, 0.5, 0), 0.72, 1600, snowWhite, 0.1);
-  const btnDirs = [[0, 0.38, 1], [0, 0.05, 1], [0, -0.28, 1]];
-  for (const b of btnDirs) {
-    const v = new THREE.Vector3(...(b as [number, number, number])).normalize().multiplyScalar(0.75).add(new THREE.Vector3(0, 0.5, 0));
-    blob(mid, v, 0.065, 50, coal, 0.11);
-  }
-  torso.add(track(makeSolid(mid, shared, { scatter })).pts);
-
-  // Cabeza y cara
-  const hd = new Dots();
-  const hc = new THREE.Vector3(0, 0.42, 0);
-  sphere(hd, hc, 0.48, 1150, snowWhite, 0.09);
-  const mouth = new Dots();
-  for (let i = -3; i <= 3; i++) {
-    const v = new THREE.Vector3(Math.sin(i * 0.14), -0.3 + 0.022 * i * i, 1).normalize().multiplyScalar(0.5).add(hc);
-    blob(mouth, v, 0.025, 10, coal, 0.07);
-  }
-  const nose = new Dots();
-  const orange = C("#ff8b2c");
-  for (let i = 0; i < 220; i++) {
-    const t = Math.random();
-    const a = Math.random() * TAU;
-    const rad = 0.075 * (1 - t);
-    const nrm = new THREE.Vector3(Math.cos(a), Math.sin(a), 0.3).normalize();
-    const p = new THREE.Vector3(Math.cos(a) * rad, Math.sin(a) * rad + 0.02, 0.44 + t * 0.42).add(new THREE.Vector3(0, hc.y, 0));
-    nose.add(p, shade(orange, nrm, 0.55), 0.075);
-  }
-  const cheeks = new Dots();
-  for (const sx of [-1, 1]) {
-    const v = new THREE.Vector3(sx * 0.55, -0.12, 0.85).normalize().multiplyScalar(0.49).add(hc);
-    blob(cheeks, v, 0.07, 30, C("#ff9fb0"), 0.07);
-  }
-  head.add(track(makeSolid(hd, shared, { scatter })).pts);
-  head.add(track(makeSolid(mouth, shared, { scatter })).pts);
-  head.add(track(makeSolid(nose, shared, { scatter })).pts);
-  head.add(track(makeSolid(cheeks, shared, { scatter, twinkle: 0.4 })).pts);
-
-  // Ojos aparte para poder parpadear
-  const eyes: THREE.Points[] = [];
-  for (const sx of [-1, 1]) {
-    const e = new Dots();
-    blob(e, new THREE.Vector3(0, 0, 0), 0.06, 55, coal, 0.1);
-    e.add(new THREE.Vector3(0.022, 0.025, 0.05), C("#ffffff"), 0.06); // brillito
-    const o = track(makeSolid(e, shared, { scatter }));
-    o.pts.position.copy(new THREE.Vector3(sx * 0.35, 0.28, 0.9).normalize().multiplyScalar(0.49).add(hc));
-    head.add(o.pts);
-    eyes.push(o.pts);
-  }
-
-  // Sombrero
-  hat.position.set(0, 0.8, 0);
-  hat.rotation.z = 0.12;
-  const hatD = new Dots();
-  const hatC = C("#4a4f72");
-  for (let i = 0; i < 420; i++) {
-    const a = Math.random() * TAU;
-    const r = 0.36 + Math.sqrt(Math.random()) * 0.26;
-    hatD.add(new THREE.Vector3(Math.cos(a) * r, (Math.random() - 0.5) * 0.04, Math.sin(a) * r), shade(hatC, new THREE.Vector3(0, 1, 0.3).normalize(), 0.6), 0.08);
-  }
-  for (let i = 0; i < 600; i++) {
-    const a = Math.random() * TAU;
-    const y = 0.13 + Math.random() * 0.5;
-    const nrm = new THREE.Vector3(Math.cos(a), 0, Math.sin(a));
-    hatD.add(new THREE.Vector3(Math.cos(a) * 0.36, y, Math.sin(a) * 0.36), shade(hatC, nrm, 0.5), 0.08);
-  }
-  for (let i = 0; i < 140; i++) {
-    const a = Math.random() * TAU;
-    const r = Math.sqrt(Math.random()) * 0.36;
-    hatD.add(new THREE.Vector3(Math.cos(a) * r, 0.63, Math.sin(a) * r), shade(hatC, new THREE.Vector3(0, 1, 0), 0.6), 0.08);
-  }
-  hat.add(track(makeSolid(hatD, shared, { scatter })).pts);
-  const band = new Dots();
-  for (let i = 0; i < 260; i++) {
-    const a = Math.random() * TAU;
-    const nrm = new THREE.Vector3(Math.cos(a), 0, Math.sin(a));
-    band.add(new THREE.Vector3(Math.cos(a) * 0.375, 0.04 + Math.random() * 0.12, Math.sin(a) * 0.375), shade(snowWhite, nrm, 0.55), 0.085);
-  }
-  const bandMat = track(makeSolid(band, shared, { scatter, tint: true }));
-  hat.add(bandMat.pts);
-
-  // Bufanda con rayas (dos materiales teñidos con la paleta de la portada)
-  const scarfA = new Dots();
-  const scarfB = new Dots();
-  const neckY = 1.1;
-  for (let i = 0; i < 900; i++) {
-    const u = Math.random() * TAU;
-    const v = Math.random() * TAU;
-    const R = 0.46;
-    const r = 0.12;
-    const p = new THREE.Vector3((R + r * Math.cos(v)) * Math.cos(u), neckY + r * Math.sin(v), (R + r * Math.cos(v)) * Math.sin(u));
-    const nrm = new THREE.Vector3(Math.cos(v) * Math.cos(u), Math.sin(v), Math.cos(v) * Math.sin(u));
-    (Math.floor((u / TAU) * 14) % 2 ? scarfA : scarfB).add(p, shade(snowWhite, nrm, 0.5), 0.085);
-  }
-  // cola de la bufanda
-  for (let i = 0; i < 260; i++) {
-    const t = Math.random();
-    const w = (Math.random() - 0.5) * 0.2;
-    const p = new THREE.Vector3(0.3 + w + t * 0.08, neckY - 0.05 - t * 0.7, 0.42 + t * 0.12 - t * t * 0.1);
-    (Math.floor(t * 6) % 2 ? scarfA : scarfB).add(p, shade(snowWhite, new THREE.Vector3(0.2, 0.2, 1).normalize(), 0.5), 0.085);
-  }
-  const scarfMatA = track(makeSolid(scarfA, shared, { scatter, tint: true }));
-  const scarfMatB = track(makeSolid(scarfB, shared, { scatter, tint: true }));
-  torso.add(scarfMatA.pts, scarfMatB.pts);
-
-  // Brazos de rama
-  const makeArm = () => {
-    const d = new Dots();
-    const wood = C("#b07a45");
-    const seg = (a: THREE.Vector3, b: THREE.Vector3, n: number, th: number) => {
-      for (let i = 0; i < n; i++) {
-        const t = Math.random();
-        const p = a.clone().lerp(b, t).add(new THREE.Vector3().randomDirection().multiplyScalar(th * (1 - t * 0.4)));
-        d.add(p, wood.clone().offsetHSL(0, 0, (Math.random() - 0.5) * 0.1), 0.065);
-      }
+    // Luz local: la del árbol (cálida) + relleno desde arriba/cámara
+    const inv = (v: THREE.Vector3) => v.clone().applyAxisAngle(new THREE.Vector3(0, 1, 0), -facing);
+    const toTreeV = inv(new THREE.Vector3(-o.pos.x, 3.5 - o.pos.y, -o.pos.z).normalize());
+    const fill = inv(new THREE.Vector3(camDirH.x, 1.2, camDirH.z).normalize());
+    const sh: Shader = (c, n, amb = 0.38) => {
+      const kt = Math.max(0, n.dot(toTreeV));
+      const kf = Math.max(0, n.dot(fill));
+      const k = amb + (1 - amb) * Math.min(1, kf * 0.75 + kt * 0.55);
+      return c.clone().multiplyScalar(k).lerp(WARM.clone().multiplyScalar(k), kt * 0.35);
     };
-    const s = new THREE.Vector3(0, 0, 0);
-    const e = new THREE.Vector3(1.15, 0.3, 0.05);
-    seg(s, e, 230, 0.04);
-    const m = s.clone().lerp(e, 0.62);
-    seg(m, m.clone().add(new THREE.Vector3(0.22, 0.28, 0)), 50, 0.025);
-    seg(e, e.clone().add(new THREE.Vector3(0.25, 0.2, 0)), 35, 0.02);
-    seg(e, e.clone().add(new THREE.Vector3(0.28, -0.08, 0.03)), 35, 0.02);
-    seg(e, e.clone().add(new THREE.Vector3(0.15, 0.3, -0.02)), 30, 0.02);
-    return track(makeSolid(d, shared, { scatter })).pts;
-  };
-  armR.add(makeArm());
-  armL.add(makeArm());
 
-  /* ---------- Entorno ---------- */
-  // Suelo nevado
+    const solid = (d: Dots, opts: { tint?: boolean; twinkle?: number } = {}) => makeSolid(d, shared, { ...opts, scatter });
+
+    const torso = new THREE.Group();
+    const head = new THREE.Group();
+    dancer.add(torso);
+    torso.add(head);
+
+    const three = o.balls === 3;
+    const bodyR = three ? 1.0 : 0.85;
+    const body = new Dots();
+    sphere(body, new THREE.Vector3(0, bodyR, 0), bodyR, three ? 2200 : 1900, snowWhite, 0.11, sh);
+    if (!three) {
+      for (const by of [0.4, 0.1]) {
+        const v = new THREE.Vector3(0, by, 1).normalize().multiplyScalar(bodyR * 1.03).add(new THREE.Vector3(0, bodyR, 0));
+        blob(body, v, 0.065, 45, coal, 0.11);
+      }
+    }
+    dancer.add(solid(body).pts);
+
+    let neckY: number;
+    if (three) {
+      torso.position.set(0, 1.85, 0);
+      const mid = new Dots();
+      sphere(mid, new THREE.Vector3(0, 0.5, 0), 0.72, 1400, snowWhite, 0.1, sh);
+      for (const by of [0.38, 0.05, -0.28]) {
+        const v = new THREE.Vector3(0, by, 1).normalize().multiplyScalar(0.75).add(new THREE.Vector3(0, 0.5, 0));
+        blob(mid, v, 0.065, 45, coal, 0.11);
+      }
+      torso.add(solid(mid).pts);
+      head.position.set(0, 1.12, 0);
+      neckY = 1.1;
+    } else {
+      torso.position.set(0, bodyR * 2 - 0.2, 0);
+      head.position.set(0, -0.05, 0);
+      neckY = 0.0;
+    }
+
+    // Cabeza
+    const hc = new THREE.Vector3(0, 0.42, 0);
+    const hd = new Dots();
+    sphere(hd, hc, 0.48, 1000, snowWhite, 0.09, sh);
+    const face = new Dots();
+    for (let i = -3; i <= 3; i++) {
+      const v = new THREE.Vector3(Math.sin(i * 0.14), -0.3 + 0.022 * i * i, 1).normalize().multiplyScalar(0.5).add(hc);
+      blob(face, v, 0.025, 9, coal, 0.07);
+    }
+    const orange = C("#ff8b2c");
+    for (let i = 0; i < 200; i++) {
+      const t = Math.random();
+      const a = Math.random() * TAU;
+      const rad = 0.075 * (1 - t);
+      const nrm = new THREE.Vector3(Math.cos(a), Math.sin(a), 0.3).normalize();
+      face.add(new THREE.Vector3(Math.cos(a) * rad, Math.sin(a) * rad + 0.02 + hc.y, 0.44 + t * 0.42), sh(orange, nrm, 0.6), 0.075);
+    }
+    for (const sx of [-1, 1]) {
+      const v = new THREE.Vector3(sx * 0.55, -0.12, 0.85).normalize().multiplyScalar(0.49).add(hc);
+      blob(face, v, 0.07, 26, C("#ff9fb0"), 0.07);
+    }
+    head.add(solid(hd).pts, solid(face).pts);
+
+    const eyes: THREE.Points[] = [];
+    for (const sx of [-1, 1]) {
+      const e = new Dots();
+      blob(e, new THREE.Vector3(0, 0, 0), 0.06, 50, coal, 0.1);
+      e.add(new THREE.Vector3(0.022, 0.025, 0.05), C("#ffffff"), 0.06);
+      const p = solid(e).pts;
+      p.position.copy(new THREE.Vector3(sx * 0.35, 0.28, 0.9).normalize().multiplyScalar(0.49).add(hc));
+      head.add(p);
+      eyes.push(p);
+    }
+
+    const tints: Snowman["tints"] = {};
+    let hat: THREE.Group | null = null;
+    let hatY = 0;
+
+    if (o.accessory === "tophat") {
+      hat = new THREE.Group();
+      hatY = 0.8;
+      hat.position.set(0, hatY, 0);
+      hat.rotation.z = 0.12;
+      const hatD = new Dots();
+      const hatC = C("#4a4f72");
+      const up = new THREE.Vector3(0, 1, 0);
+      for (let i = 0; i < 380; i++) {
+        const a = Math.random() * TAU;
+        const r = 0.36 + Math.sqrt(Math.random()) * 0.26;
+        hatD.add(new THREE.Vector3(Math.cos(a) * r, (Math.random() - 0.5) * 0.04, Math.sin(a) * r), sh(hatC, up, 0.6), 0.08);
+      }
+      for (let i = 0; i < 540; i++) {
+        const a = Math.random() * TAU;
+        const nrm = new THREE.Vector3(Math.cos(a), 0, Math.sin(a));
+        hatD.add(new THREE.Vector3(Math.cos(a) * 0.36, 0.13 + Math.random() * 0.5, Math.sin(a) * 0.36), sh(hatC, nrm, 0.5), 0.08);
+      }
+      for (let i = 0; i < 130; i++) {
+        const a = Math.random() * TAU;
+        const r = Math.sqrt(Math.random()) * 0.36;
+        hatD.add(new THREE.Vector3(Math.cos(a) * r, 0.63, Math.sin(a) * r), sh(hatC, up, 0.6), 0.08);
+      }
+      hat.add(solid(hatD).pts);
+      const band = new Dots();
+      for (let i = 0; i < 240; i++) {
+        const a = Math.random() * TAU;
+        const nrm = new THREE.Vector3(Math.cos(a), 0, Math.sin(a));
+        band.add(new THREE.Vector3(Math.cos(a) * 0.375, 0.04 + Math.random() * 0.12, Math.sin(a) * 0.375), sh(snowWhite, nrm, 0.55), 0.085);
+      }
+      const bm = solid(band, { tint: true });
+      tints.band = bm.uniforms.uTint;
+      hat.add(bm.pts);
+      head.add(hat);
+    } else if (o.accessory === "beanie") {
+      hat = new THREE.Group();
+      hatY = 0.42;
+      hat.position.set(0, hatY, 0);
+      hat.rotation.z = -0.08;
+      const knit = new Dots();
+      const wool = C("#d8c3a3");
+      for (let i = 0; i < 700; i++) {
+        // casquete sobre la cabeza
+        const u = Math.random();
+        const a = Math.random() * TAU;
+        const y = 0.1 + u * 0.4;
+        const n = new THREE.Vector3(Math.cos(a) * Math.sqrt(Math.max(0, 1 - (y / 0.52) ** 2)), y / 0.52, Math.sin(a) * Math.sqrt(Math.max(0, 1 - (y / 0.52) ** 2))).normalize();
+        const p = n.clone().multiplyScalar(0.53);
+        // textura de tejido en rayas verticales
+        const rib = Math.floor((a / TAU) * 28) % 2 ? 1 : 0.85;
+        knit.add(p, sh(wool.clone().multiplyScalar(rib), n, 0.5), 0.085);
+      }
+      hat.add(solid(knit).pts);
+      const cuff = new Dots();
+      for (let i = 0; i < 360; i++) {
+        const a = Math.random() * TAU;
+        const nrm = new THREE.Vector3(Math.cos(a), 0, Math.sin(a));
+        cuff.add(new THREE.Vector3(Math.cos(a) * 0.54, 0.02 + Math.random() * 0.15, Math.sin(a) * 0.54), sh(snowWhite, nrm, 0.55), 0.09);
+      }
+      const cm = solid(cuff, { tint: true });
+      tints.band = cm.uniforms.uTint;
+      hat.add(cm.pts);
+      const pom = new Dots();
+      sphere(pom, new THREE.Vector3(0, 0.6, 0), 0.13, 120, snowWhite, 0.08, sh);
+      hat.add(solid(pom).pts);
+      head.add(hat);
+    }
+
+    if (o.scarf) {
+      const sa = new Dots();
+      const sb = new Dots();
+      for (let i = 0; i < 800; i++) {
+        const u = Math.random() * TAU;
+        const v = Math.random() * TAU;
+        const R = 0.46;
+        const r = 0.12;
+        const p = new THREE.Vector3((R + r * Math.cos(v)) * Math.cos(u), neckY + r * Math.sin(v), (R + r * Math.cos(v)) * Math.sin(u));
+        const nrm = new THREE.Vector3(Math.cos(v) * Math.cos(u), Math.sin(v), Math.cos(v) * Math.sin(u));
+        (Math.floor((u / TAU) * 14) % 2 ? sa : sb).add(p, sh(snowWhite, nrm, 0.5), 0.085);
+      }
+      for (let i = 0; i < 240; i++) {
+        const t = Math.random();
+        const w = (Math.random() - 0.5) * 0.2;
+        const p = new THREE.Vector3(0.3 + w + t * 0.08, neckY - 0.05 - t * 0.7, 0.42 + t * 0.12 - t * t * 0.1);
+        (Math.floor(t * 6) % 2 ? sa : sb).add(p, sh(snowWhite, new THREE.Vector3(0.2, 0.2, 1).normalize(), 0.5), 0.085);
+      }
+      const ma = solid(sa, { tint: true });
+      const mb = solid(sb, { tint: true });
+      tints.scarfA = ma.uniforms.uTint;
+      tints.scarfB = mb.uniforms.uTint;
+      torso.add(ma.pts, mb.pts);
+    }
+
+    let armL: THREE.Group | null = null;
+    let armR: THREE.Group | null = null;
+    if (o.arms) {
+      const makeArm = () => {
+        const d = new Dots();
+        const wood = C("#b07a45");
+        const seg = (a: THREE.Vector3, b: THREE.Vector3, n: number, th: number) => {
+          for (let i = 0; i < n; i++) {
+            const t = Math.random();
+            const p = a.clone().lerp(b, t).add(new THREE.Vector3().randomDirection().multiplyScalar(th * (1 - t * 0.4)));
+            d.add(p, wood.clone().offsetHSL(0, 0, (Math.random() - 0.5) * 0.1), 0.065);
+          }
+        };
+        const s = new THREE.Vector3();
+        const e = new THREE.Vector3(1.1, 0.3, 0.05);
+        seg(s, e, 210, 0.04);
+        const m = s.clone().lerp(e, 0.62);
+        seg(m, m.clone().add(new THREE.Vector3(0.22, 0.28, 0)), 45, 0.025);
+        seg(e, e.clone().add(new THREE.Vector3(0.25, 0.2, 0)), 32, 0.02);
+        seg(e, e.clone().add(new THREE.Vector3(0.28, -0.08, 0.03)), 32, 0.02);
+        return solid(d).pts;
+      };
+      armR = new THREE.Group();
+      armL = new THREE.Group();
+      const ay = three ? 0.78 : -0.45;
+      const ax = three ? 0.6 : 0.72;
+      armR.position.set(ax, ay, 0);
+      armL.position.set(-ax, ay, 0);
+      armL.scale.x = -1;
+      armR.add(makeArm());
+      armL.add(makeArm());
+      torso.add(armL, armR);
+    }
+
+    scene.add(base);
+    return { base, dancer, torso, head, armL, armR, hat, eyes, scatter, tints, blinkAt: 2 + Math.random() * 4, hatY };
+  };
+
+  const snowmen = [
+    makeSnowman({ pos: new THREE.Vector3(-4.1, 0, -0.5), scale: 0.66, balls: 3, accessory: "tophat", scarf: true, arms: true, faceMix: 0.2 }),
+    makeSnowman({ pos: new THREE.Vector3(4.3, 0, -1.3), scale: 0.6, balls: 3, accessory: "beanie", scarf: false, arms: true, faceMix: 0.25 }),
+    makeSnowman({ pos: new THREE.Vector3(-2.6, 0, 3.7), scale: 0.62, balls: 2, accessory: "none", scarf: false, arms: true, faceMix: 0.55 }),
+    makeSnowman({ pos: new THREE.Vector3(2.9, 0, 3.5), scale: 0.66, balls: 2, accessory: "none", scarf: true, arms: false, faceMix: 0.15 }),
+  ];
+
+  /* ---------- Árbol ---------- */
+  const treeL = new THREE.Vector3(0.45, 0.55, 0.7).normalize();
+  const treeSh = (c: THREE.Color, n: THREE.Vector3, amb = 0.4) => shade(c, n, amb, treeL);
+  const tree = new Dots();
+  const greens = [C("#3fbf78"), C("#2a9a5e"), C("#55d08a"), C("#33ad6a")];
+  const tiers = 5;
+  const tierY = (i: number) => 0.55 + i * 1.15;
+  const tierH = (i: number) => 2.0 - i * 0.12;
+  const tierR = (i: number) => 2.55 - i * 0.46;
+  for (let i = 0; i < tiers; i++) {
+    const y0 = tierY(i);
+    const h = tierH(i);
+    const R = tierR(i);
+    const n = 3000 - i * 420;
+    for (let k = 0; k < n; k++) {
+      const t = Math.sqrt(Math.random());
+      const a = Math.random() * TAU;
+      // borde ondulado: ramas que cuelgan
+      const droop = t > 0.85 ? 0.12 * Math.max(0, Math.sin(a * 9)) : 0;
+      const depth = 0.88 + Math.random() * 0.12;
+      const r = R * t * depth;
+      const nrm = new THREE.Vector3(Math.cos(a), R / h, Math.sin(a)).normalize();
+      tree.add(new THREE.Vector3(Math.cos(a) * r, y0 + h * (1 - t) - droop, Math.sin(a) * r), treeSh(greens[k % 4], nrm, 0.5), 0.13);
+    }
+  }
+  // Troncos en la base, radiales como en la ilustración
+  const bark = [C("#a0683c"), C("#b97c4a"), C("#8a5830")];
+  const nLogs = 7;
+  for (let l = 0; l < nLogs; l++) {
+    const a = (l / nLogs) * TAU + 0.3;
+    const dir = new THREE.Vector3(Math.cos(a), 0, Math.sin(a));
+    const inner = dir.clone().multiplyScalar(0.7).add(new THREE.Vector3(0, 0.6, 0));
+    const outer = dir.clone().multiplyScalar(2.85).add(new THREE.Vector3(0, 0.3, 0));
+    const axis = outer.clone().sub(inner).normalize();
+    const side = new THREE.Vector3().crossVectors(axis, new THREE.Vector3(0, 1, 0)).normalize();
+    const upv = new THREE.Vector3().crossVectors(side, axis).normalize();
+    const R = 0.27;
+    for (let k = 0; k < 420; k++) {
+      const t = Math.random();
+      const th = Math.random() * TAU;
+      const n = side.clone().multiplyScalar(Math.cos(th)).add(upv.clone().multiplyScalar(Math.sin(th)));
+      const p = inner.clone().lerp(outer, t).add(n.clone().multiplyScalar(R));
+      tree.add(p, treeSh(bark[k % 3], n, 0.55), 0.12);
+    }
+    // cara del corte, con anillos
+    for (let k = 0; k < 90; k++) {
+      const th = Math.random() * TAU;
+      const rr = Math.sqrt(Math.random()) * R;
+      const ring = Math.floor((rr / R) * 4) % 2 ? 0.85 : 1;
+      const p = outer.clone().add(side.clone().multiplyScalar(Math.cos(th) * rr)).add(upv.clone().multiplyScalar(Math.sin(th) * rr));
+      tree.add(p, treeSh(C("#e8bd84").multiplyScalar(ring), axis, 0.7), 0.11);
+    }
+  }
+  const treeObj = makeSolid(tree, shared, {});
+  scene.add(treeObj.pts);
+
+  /* ---------- Luces ---------- */
+  const L = { pos: [] as number[], size: [] as number[], pal: [] as number[], idx: [] as number[], bright: [] as number[], rand: [] as number[] };
+  const addLight = (p: THREE.Vector3, size: number, pal: number, idx: number, bright = 1) => {
+    L.pos.push(p.x, p.y, p.z);
+    L.size.push(size);
+    L.pal.push(pal);
+    L.idx.push(idx);
+    L.bright.push(bright);
+    L.rand.push(Math.random(), Math.random(), Math.random());
+  };
+  // radio exterior del árbol a una altura dada
+  const treeRadius = (y: number) => {
+    let r = 0;
+    for (let i = 0; i < tiers; i++) {
+      const t = 1 - (y - tierY(i)) / tierH(i);
+      if (t >= 0 && t <= 1) r = Math.max(r, tierR(i) * t);
+    }
+    return r;
+  };
+  // Esferas: mitad con colores de la portada, mitad multicolor clásico
+  let orn = 0;
+  for (let i = 0; i < 140; i++) {
+    const y = 0.8 + Math.pow(Math.random(), 1.15) * 6.0;
+    const a = Math.random() * TAU;
+    const r = treeRadius(y) * 0.97;
+    if (r < 0.15) continue;
+    const pal = i % 2 ? i % 3 : 6 + (i % 4);
+    addLight(new THREE.Vector3(Math.cos(a) * r, y, Math.sin(a) * r), 1.05, pal, orn++);
+  }
+  // Guirnaldas de cuentas doradas (dos espirales)
+  for (const off of [0, Math.PI]) {
+    for (let y = 0.9; y < 6.6; y += 0.035) {
+      const a = y * 2.1 + off;
+      const r = treeRadius(y) * 0.99 + 0.03;
+      if (r < 0.15) continue;
+      addLight(new THREE.Vector3(Math.cos(a) * r, y - 0.06 * Math.sin(a * 3), Math.sin(a) * r), 0.2, 5, -1, 1);
+    }
+  }
+  // Estrella de 5 puntas, en dos planos cruzados para verse desde cualquier ángulo
+  const starC = new THREE.Vector3(0, TREE_TOP, 0);
+  const inStar = (x: number, y: number) => {
+    const ang = Math.atan2(y, x) - Math.PI / 2;
+    const r = Math.hypot(x, y);
+    const seg = TAU / 5;
+    const m = ((ang % seg) + seg) % seg;
+    const f = Math.abs(m - seg / 2) / (seg / 2); // 0 en la punta, 1 en el valle
+    const edge = 0.6 - f * 0.34;
+    return r <= edge;
+  };
+  for (let i = 0; i < 520; i++) {
+    const x = (Math.random() - 0.5) * 1.3;
+    const y = (Math.random() - 0.5) * 1.3;
+    if (!inStar(x, y)) continue;
+    const plane = i % 2 ? new THREE.Vector3(x, y, 0) : new THREE.Vector3(0, y, x);
+    addLight(plane.add(starC), 0.22, 4, -2);
+  }
+  addLight(starC.clone(), 2.6, 4, -2, 0.7);
+  addLight(starC.clone(), 9.0, 4, -3, 0.4);
+  // Aura del árbol (brillo suave que respira con el ritmo)
+  for (let i = 0; i < 70; i++) {
+    const y = 0.6 + Math.random() * 6.0;
+    const a = Math.random() * TAU;
+    const r = treeRadius(y) * 0.7;
+    addLight(new THREE.Vector3(Math.cos(a) * r, y, Math.sin(a) * r), 6.0, 3, -3, 0.16);
+  }
+
+  const lightU = {
+    uTime: shared.uTime,
+    uPixelRatio: shared.uPixelRatio,
+    uP0: { value: new THREE.Color() },
+    uP1: { value: new THREE.Color() },
+    uP2: { value: new THREE.Color() },
+    uBeatIndex: { value: 0 },
+    uBeatFrac: { value: 1 },
+    uPlaying: { value: 0 },
+    uEnergy: { value: 0.7 },
+  };
+  const lightMat = new THREE.ShaderMaterial({
+    vertexShader: LIGHT_VERT,
+    fragmentShader: LIGHT_FRAG,
+    uniforms: lightU,
+    transparent: true,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending,
+  });
+  const lightPoints = (l: typeof L) => {
+    const g = new THREE.BufferGeometry();
+    g.setAttribute("position", new THREE.Float32BufferAttribute(l.pos, 3));
+    g.setAttribute("aSize", new THREE.Float32BufferAttribute(l.size, 1));
+    g.setAttribute("aPal", new THREE.Float32BufferAttribute(l.pal, 1));
+    g.setAttribute("aIdx", new THREE.Float32BufferAttribute(l.idx, 1));
+    g.setAttribute("aBright", new THREE.Float32BufferAttribute(l.bright, 1));
+    g.setAttribute("aRand", new THREE.Float32BufferAttribute(l.rand, 3));
+    const p = new THREE.Points(g, lightMat);
+    p.frustumCulled = false;
+    return p;
+  };
+  scene.add(lightPoints(L));
+
+  // Cielo: estrellas y luna en el fondo, pegadas a la cámara (franja superior)
+  const S = { pos: [] as number[], size: [] as number[], pal: [] as number[], idx: [] as number[], bright: [] as number[], rand: [] as number[] };
+  const addSky = (x: number, y: number, size: number, pal: number, bright: number) => {
+    S.pos.push(x, y, -60);
+    S.size.push(size);
+    S.pal.push(pal);
+    S.idx.push(-100);
+    S.bright.push(bright);
+    S.rand.push(Math.random(), Math.random(), Math.random());
+  };
+  for (let i = 0; i < 420; i++) {
+    const y = 12 + Math.pow(Math.random(), 0.8) * 14;
+    const big = Math.random() < 0.06;
+    addSky((Math.random() - 0.5) * 110, y, big ? 1.4 : 0.35 + Math.random() * 0.5, big ? [6, 8, 9, 4][i % 4] : 3, big ? 0.9 : 0.85);
+  }
+  camera.add(lightPoints(S));
+  // luna creciente (objeto aparte para acomodarla según el ancho de pantalla)
+  S.pos = []; S.size = []; S.pal = []; S.idx = []; S.bright = []; S.rand = [];
+  const moon = { x: 0, y: 0, r: 2.8 };
+  for (let i = 0; i < 520; i++) {
+    const a = Math.random() * TAU;
+    const r = Math.sqrt(Math.random()) * moon.r;
+    const x = Math.cos(a) * r;
+    const y = Math.sin(a) * r;
+    if (Math.hypot(x + 1.3, y + 0.7) < moon.r * 0.86) continue;
+    addSky(moon.x + x, moon.y + y, 0.65, 3, 0.85);
+  }
+  addSky(moon.x - 0.9, moon.y - 0.3, 9, 3, 0.07);
+  const moonObj = lightPoints(S);
+  camera.add(moonObj);
+
+  /* ---------- Suelo ---------- */
   const groundD = new Dots();
-  const step = 0.27;
-  for (let x = -17; x <= 17; x += step) {
-    for (let z = -17; z <= 17; z += step) {
+  const step = 0.24;
+  for (let x = -22; x <= 22; x += step) {
+    for (let z = -22; z <= 22; z += step) {
       const px = x + (Math.random() - 0.5) * step * 0.9;
       const pz = z + (Math.random() - 0.5) * step * 0.9;
       const r = Math.hypot(px, pz);
-      if (r > 17) continue;
-      const y = 0.08 * Math.sin(px * 0.7) * Math.cos(pz * 0.6) + 0.04 * Math.sin(px * 1.9 + pz * 1.3) + 0.22 * Math.exp(-(r * r) / 2.2) - 0.05;
-      const c = C("#cfe0ff").multiplyScalar(0.45 + 0.35 * Math.random());
-      groundD.add(new THREE.Vector3(px, y, pz), c, 0.075 + Math.random() * 0.04);
+      if (r > 22) continue;
+      const y = 0.08 * Math.sin(px * 0.7) * Math.cos(pz * 0.6) + 0.04 * Math.sin(px * 1.9 + pz * 1.3) - 0.04;
+      const glow = Math.exp(-(r * r) / 18);
+      const c = C("#dfeaff").multiplyScalar(0.78 + 0.22 * Math.random()).lerp(WARM, glow * 0.6);
+      groundD.add(new THREE.Vector3(px, y, pz), c, 0.1 + Math.random() * 0.05);
     }
   }
   const groundU = {
@@ -541,128 +869,32 @@ export function createScene(container: HTMLElement, onSky: (top: string, bottom:
   };
   const ground = new THREE.Points(
     groundD.geometry(),
-    new THREE.ShaderMaterial({ vertexShader: GROUND_VERT, fragmentShader: SOLID_FRAG.replace("uniform float uOpacity;", "const float uOpacity = 1.0;"), uniforms: groundU, transparent: true, depthWrite: false }),
+    new THREE.ShaderMaterial({
+      vertexShader: GROUND_VERT.replace("smoothstep(17.0, 7.0, r)", "smoothstep(22.0, 12.0, r)"),
+      fragmentShader: SOLID_FRAG.replace("uniform float uOpacity;", "const float uOpacity = 1.0;"),
+      uniforms: groundU,
+      transparent: true,
+      depthWrite: false,
+    }),
   );
   ground.frustumCulled = false;
   scene.add(ground);
 
-  // Luces (guirnaldas, estrellas en puntas, estrellas del cielo, luna)
-  const lightPos: number[] = [];
-  const lightSize: number[] = [];
-  const lightPal: number[] = [];
-  const lightIdx: number[] = [];
-  const lightRand: number[] = [];
-  const addLight = (p: THREE.Vector3, size: number, pal: number, idx: number) => {
-    lightPos.push(p.x, p.y, p.z);
-    lightSize.push(size);
-    lightPal.push(pal);
-    lightIdx.push(idx);
-    lightRand.push(Math.random(), Math.random(), Math.random());
-  };
-
-  // Pinos
-  const treeSpots: [number, number, number][] = [
-    [-5.2, -3.5, 1.0], [5.0, -4.5, 1.15], [-8.6, -9, 1.35], [8.4, -10, 1.4], [-2.2, -11.5, 1.2], [2.8, -14, 1.5], [-11.5, -4, 0.9], [11.2, -3.2, 0.85],
-  ];
-  const treeD = new Dots();
-  const greens = [C("#2f8f5b"), C("#1f6e47"), C("#3fa36a")];
-  let lightCounter = 0;
-  for (const [tx, tz, sc] of treeSpots) {
-    const base = new THREE.Vector3(tx, 0, tz);
-    for (let i = 0; i < 70; i++) {
-      const a = Math.random() * TAU;
-      treeD.add(new THREE.Vector3(Math.cos(a) * 0.15 * sc, Math.random() * 0.5 * sc, Math.sin(a) * 0.15 * sc).add(base), C("#7a5030"), 0.08 * sc);
-    }
-    for (let tier = 0; tier < 3; tier++) {
-      const y0 = (0.45 + tier * 0.85) * sc;
-      const h = 1.5 * sc;
-      const R = (1.35 - tier * 0.32) * sc;
-      const n = Math.floor(480 * sc);
-      for (let i = 0; i < n; i++) {
-        const t = Math.sqrt(Math.random());
-        const a = Math.random() * TAU;
-        const r = R * t;
-        const nrm = new THREE.Vector3(Math.cos(a), R / h, Math.sin(a)).normalize();
-        const c = shade(greens[i % 3], nrm, 0.45);
-        treeD.add(new THREE.Vector3(Math.cos(a) * r, y0 + h * (1 - t), Math.sin(a) * r).add(base), c, 0.085 * sc);
-      }
-      for (let i = 0; i < 70 * sc; i++) {
-        const a = Math.random() * TAU;
-        const r = R * (0.75 + Math.random() * 0.25);
-        treeD.add(new THREE.Vector3(Math.cos(a) * r, y0 + h * (1 - r / R) + 0.05, Math.sin(a) * r).add(base), snowWhite.clone().multiplyScalar(0.85), 0.08 * sc);
-      }
-    }
-    // guirnalda en espiral
-    const top = (0.45 + 2 * 0.85 + 1.5) * sc;
-    const nL = Math.floor(46 * sc);
-    for (let i = 0; i < nL; i++) {
-      const t = i / nL;
-      const y = 0.55 * sc + t * (top - 0.8 * sc);
-      const rr = 1.3 * sc * (1 - t) + 0.12;
-      const a = t * TAU * 3.2 + tx;
-      addLight(new THREE.Vector3(Math.cos(a) * rr, y, Math.sin(a) * rr).add(base), 0.34 * sc, lightCounter % 3, lightCounter);
-      lightCounter++;
-    }
-    addLight(new THREE.Vector3(0, top + 0.08, 0).add(base), 0.9 * sc, 3, -10);
-  }
-  scene.add(track(makeSolid(treeD, shared, {})).pts);
-
-  // Estrellas del cielo
-  for (let i = 0; i < 520; i++) {
-    const v = new THREE.Vector3().randomDirection();
-    v.y = Math.abs(v.y) * 0.85 + 0.12;
-    v.z = -Math.abs(v.z);
-    v.normalize().multiplyScalar(60);
-    addLight(v, 0.35 + Math.random() * 0.7, 3, -100 - i);
-  }
-  // Luna de puntos
-  const moonC = new THREE.Vector3(-14, 17, -40);
-  for (let i = 0; i < 380; i++) {
-    const a = Math.random() * TAU;
-    const r = Math.sqrt(Math.random()) * 3.2;
-    addLight(new THREE.Vector3(Math.cos(a) * r, Math.sin(a) * r, 0).add(moonC), 0.75, 3, -1000 - i);
-  }
-
-  const lightGeo = new THREE.BufferGeometry();
-  lightGeo.setAttribute("position", new THREE.Float32BufferAttribute(lightPos, 3));
-  lightGeo.setAttribute("aSize", new THREE.Float32BufferAttribute(lightSize, 1));
-  lightGeo.setAttribute("aPal", new THREE.Float32BufferAttribute(lightPal, 1));
-  lightGeo.setAttribute("aIdx", new THREE.Float32BufferAttribute(lightIdx, 1));
-  lightGeo.setAttribute("aRand", new THREE.Float32BufferAttribute(lightRand, 3));
-  const lightU = {
-    uTime: shared.uTime,
-    uPixelRatio: shared.uPixelRatio,
-    uP0: { value: new THREE.Color() },
-    uP1: { value: new THREE.Color() },
-    uP2: { value: new THREE.Color() },
-    uWarm: { value: new THREE.Color("#ffe6a8") },
-    uBeatIndex: { value: 0 },
-    uBeatFrac: { value: 1 },
-    uPlaying: { value: 0 },
-    uTwinkle: { value: 1 },
-  };
-  const lights = new THREE.Points(
-    lightGeo,
-    new THREE.ShaderMaterial({ vertexShader: LIGHT_VERT, fragmentShader: LIGHT_FRAG, uniforms: lightU, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending }),
-  );
-  lights.frustumCulled = false;
-  scene.add(lights);
-
-  // Nieve cayendo
+  /* ---------- Nieve ---------- */
   const isSmall = Math.min(window.innerWidth, window.innerHeight) < 500;
   const snowN = isSmall ? 1100 : 1700;
-  const snowPos: number[] = [];
-  const snowSize: number[] = [];
-  const snowRand: number[] = [];
+  const sp: number[] = [];
+  const ss: number[] = [];
+  const sr: number[] = [];
   for (let i = 0; i < snowN; i++) {
-    snowPos.push((Math.random() - 0.5) * 30, Math.random() * 15, -16 + Math.random() * 25);
-    snowSize.push(0.06 + Math.random() * 0.12);
-    snowRand.push(Math.random(), Math.random(), Math.random());
+    sp.push((Math.random() - 0.5) * 32, Math.random() * 15, (Math.random() - 0.5) * 32);
+    ss.push(0.07 + Math.random() * 0.12);
+    sr.push(Math.random(), Math.random(), Math.random());
   }
   const snowGeo = new THREE.BufferGeometry();
-  snowGeo.setAttribute("position", new THREE.Float32BufferAttribute(snowPos, 3));
-  snowGeo.setAttribute("aSize", new THREE.Float32BufferAttribute(snowSize, 1));
-  snowGeo.setAttribute("aRand", new THREE.Float32BufferAttribute(snowRand, 3));
+  snowGeo.setAttribute("position", new THREE.Float32BufferAttribute(sp, 3));
+  snowGeo.setAttribute("aSize", new THREE.Float32BufferAttribute(ss, 1));
+  snowGeo.setAttribute("aRand", new THREE.Float32BufferAttribute(sr, 3));
   const snowU = { uTime: shared.uTime, uPixelRatio: shared.uPixelRatio, uFall: { value: 0 }, uWind: { value: 0 } };
   const snow = new THREE.Points(
     snowGeo,
@@ -671,7 +903,7 @@ export function createScene(container: HTMLElement, onSky: (top: string, bottom:
   snow.frustumCulled = false;
   scene.add(snow);
 
-  /* ---------- Estado de animación ---------- */
+  /* ---------- Animación ---------- */
   const pal = {
     p: new THREE.Color().setRGB(...music.palette.primary),
     s: new THREE.Color().setRGB(...music.palette.secondary),
@@ -679,19 +911,19 @@ export function createScene(container: HTMLElement, onSky: (top: string, bottom:
   };
   const target = new THREE.Color();
   const lerpTo = (c: THREE.Color, rgb: RGB, k: number) => c.lerp(target.setRGB(...rgb), k);
+  const hex = (c: THREE.Color) => `#${c.getHexString()}`;
 
-  let playing = 0; // 0..1 suavizado
-  let style = 0;
-  let prevStyle = 0;
-  let styleSince = -10;
+  let playing = 0;
   let lastSegment = -1;
   let lastTrack = "";
   let seq = [0, 1, 2, 3, 4, 5];
+  const styles = [0, 1, 2, 3];
+  const prevStyles = [0, 1, 2, 3];
+  const styleSince = [-10, -10, -10, -10];
   let lastBeatInt = -1;
   let lastBeatAt = -10;
   let beatStrength = 0;
   let fall = 0;
-  let blinkAt = 3;
   let skyTimer = 0;
   let last = performance.now();
   let elapsed = 0;
@@ -702,12 +934,12 @@ export function createScene(container: HTMLElement, onSky: (top: string, bottom:
     renderer.setSize(w, h, false);
     camera.aspect = w / h;
     camera.updateProjectionMatrix();
+    // a 60 de distancia: media altura visible ≈ 21.8
+    moonObj.position.set(Math.min(13, 21.8 * camera.aspect * 0.62), 15.5, 0);
   };
   const ro = new ResizeObserver(resize);
   ro.observe(container);
   resize();
-
-  const hex = (c: THREE.Color) => `#${c.getHexString()}`;
 
   let raf = 0;
   const frame = () => {
@@ -719,26 +951,25 @@ export function createScene(container: HTMLElement, onSky: (top: string, bottom:
     const t = elapsed;
     shared.uTime.value = t;
 
-    // Paleta suave
+    // Paleta
     const k = 1 - Math.exp(-dt * 1.4);
     lerpTo(pal.p, music.palette.primary, k);
     lerpTo(pal.s, music.palette.secondary, k);
     lerpTo(pal.a, music.palette.accent, k);
-    scarfMatA.uniforms.uTint.value.copy(pal.p);
-    scarfMatB.uniforms.uTint.value.copy(pal.a).lerp(snowWhite, 0.35);
-    bandMat.uniforms.uTint.value.copy(pal.s);
+    for (const s of snowmen) {
+      s.tints.scarfA?.value.copy(pal.p);
+      s.tints.scarfB?.value.copy(pal.a).lerp(snowWhite, 0.35);
+      s.tints.band?.value.copy(pal.s);
+    }
     lightU.uP0.value.copy(pal.p);
     lightU.uP1.value.copy(pal.s);
     lightU.uP2.value.copy(pal.a);
-    groundU.uRippleColor.value.copy(pal.a);
+    groundU.uRippleColor.value.copy(pal.a).lerp(WARM, 0.4);
 
-    // Cielo (CSS detrás del canvas)
     skyTimer += dt;
     if (skyTimer > 0.15) {
       skyTimer = 0;
-      const top = new THREE.Color("#03050c").lerp(pal.s, 0.13);
-      const bottom = new THREE.Color("#0a1430").lerp(pal.p, 0.2);
-      onSky(hex(top), hex(bottom));
+      onSky(hex(new THREE.Color("#040714").lerp(pal.s, 0.1)), hex(new THREE.Color("#141c46").lerp(pal.p, 0.14)));
     }
 
     // Reproducción
@@ -748,26 +979,28 @@ export function createScene(container: HTMLElement, onSky: (top: string, bottom:
     const prog = currentProgress(now) / Math.max(1, music.durationMs);
     const finale = prog > 0.85 ? (prog - 0.85) / 0.15 : 0;
     const e = (0.5 + 0.5 * music.energy) * (1 + finale * 0.35);
+    lightU.uEnergy.value = music.energy;
 
-    // Cambio de canción: nueva secuencia de bailes
     if (music.trackId !== lastTrack) {
       lastTrack = music.trackId;
       const h = hashString(music.trackId || "none");
       seq = [0, 1, 2, 3, 4, 5].sort((x, y) => ((h >> (x * 3)) & 7) - ((h >> (y * 3)) & 7) || x - y);
       lastSegment = -1;
     }
+    // Cada muñeco con un baile distinto; rotan cada 16 beats
     const segment = Math.floor(b / 16);
     if (segment !== lastSegment) {
       lastSegment = segment;
-      const next = seq[((segment % seq.length) + seq.length) % seq.length];
-      if (next !== style) {
-        prevStyle = style;
-        style = next;
-        styleSince = t;
+      for (let i = 0; i < snowmen.length; i++) {
+        const next = seq[(((segment + i) % 6) + 6) % 6];
+        if (next !== styles[i]) {
+          prevStyles[i] = styles[i];
+          styles[i] = next;
+          styleSince[i] = t + i * 0.15;
+        }
       }
     }
 
-    // Eventos de beat
     const bi = Math.floor(b);
     if (isPlaying && bi !== lastBeatInt) {
       lastBeatAt = t;
@@ -775,69 +1008,72 @@ export function createScene(container: HTMLElement, onSky: (top: string, bottom:
     }
     lastBeatInt = bi;
     const sinceBeat = t - lastBeatAt;
-    groundU.uRippleR.value = sinceBeat * 7.5;
+    groundU.uRippleR.value = 1.5 + sinceBeat * 8;
     groundU.uRippleAmp.value = beatStrength * Math.exp(-sinceBeat * 1.1) * playing;
     lightU.uBeatIndex.value = bi;
     lightU.uBeatFrac.value = b - bi;
     lightU.uPlaying.value = playing;
-    shared.uGlow.value = Math.exp(-(b - bi) * 6) * 0.45 * playing * e;
+    shared.uGlow.value = Math.exp(-(b - bi) * 6) * 0.3 * playing * e;
 
-    // Pose final
-    const blend = Math.min(1, (t - styleSince) / 1.3);
-    const sm = blend * blend * (3 - 2 * blend);
-    let dance = dancePose(style, b, e);
-    if (sm < 1) dance = mixPose(dancePose(prevStyle, b, e), dance, sm);
-    const pose = mixPose(idlePose(t), dance, playing);
-
-    root.position.set(pose.x, pose.y, 0);
-    root.rotation.set(0, pose.rotY, pose.rotZ);
-    root.scale.set(1 - pose.sq * 0.5, 1 + pose.sq, 1 - pose.sq * 0.5);
-    torso.rotation.set(pose.torsoX, pose.torsoY, pose.torsoZ);
-    head.rotation.set(pose.headX, pose.headY, pose.headZ);
-    armR.rotation.set(0, pose.armRy, pose.armR);
-    armL.rotation.set(0, pose.armLy, -pose.armL);
-    hat.rotation.z = 0.12 + pose.hat;
-    hat.position.y = 0.8 + pose.hat * 0.25;
-
-    // Parpadeo
-    if (t > blinkAt) {
-      const bt = t - blinkAt;
-      const s = bt < 0.14 ? Math.max(0.1, 1 - Math.sin((bt / 0.14) * Math.PI)) : 1;
-      eyes.forEach((ey) => ey.scale.set(1, s, 1));
-      if (bt > 0.14) blinkAt = t + 2.5 + Math.random() * 4;
-    }
-
-    // Dispersión al cambiar de canción
+    // Muñecos
     const tc = (now - music.trackChangedAt) / 1000;
-    let sc = 0;
-    if (tc < 0.45) sc = 1 - Math.pow(1 - tc / 0.45, 3);
-    else if (tc < 2.3) {
-      const u = (tc - 0.45) / 1.85;
-      sc = 1 - u * u * (3 - 2 * u);
-    }
-    // Al iniciar: se forma desde la nada
-    if (t < 2.2) sc = Math.max(sc, 1 - Math.min(1, t / 2.2) ** 0.6);
-    scatter.value = sc;
+    snowmen.forEach((s, i) => {
+      const blend = Math.max(0, Math.min(1, (t - styleSince[i]) / 1.3));
+      const sm = blend * blend * (3 - 2 * blend);
+      let dance = dancePose(styles[i], b, e);
+      if (sm < 1) dance = mixPose(dancePose(prevStyles[i], b, e), dance, sm);
+      const pose = mixPose(idlePose(t + i * 7.3), dance, playing);
+
+      s.dancer.position.set(pose.x, pose.y, 0);
+      s.dancer.rotation.set(0, pose.rotY, pose.rotZ);
+      s.dancer.scale.set(1 - pose.sq * 0.5, 1 + pose.sq, 1 - pose.sq * 0.5);
+      s.torso.rotation.set(pose.torsoX, pose.torsoY, pose.torsoZ);
+      s.head.rotation.set(pose.headX, pose.headY, pose.headZ);
+      s.armR?.rotation.set(0, pose.armRy, pose.armR);
+      s.armL?.rotation.set(0, pose.armLy, -pose.armL);
+      if (s.hat) {
+        s.hat.position.y = s.hatY + pose.hat * 0.25;
+      }
+
+      if (t > s.blinkAt) {
+        const bt = t - s.blinkAt;
+        const sc = bt < 0.14 ? Math.max(0.1, 1 - Math.sin((bt / 0.14) * Math.PI)) : 1;
+        s.eyes.forEach((ey) => ey.scale.set(1, sc, 1));
+        if (bt > 0.14) s.blinkAt = t + 2.5 + Math.random() * 4;
+      }
+
+      // Dispersión escalonada al cambiar de canción
+      const ti = tc - i * 0.18;
+      let sc = 0;
+      if (ti >= 0 && ti < 0.45) sc = 1 - Math.pow(1 - ti / 0.45, 3);
+      else if (ti >= 0.45 && ti < 2.3) {
+        const u = (ti - 0.45) / 1.85;
+        sc = 1 - u * u * (3 - 2 * u);
+      }
+      const ts = t - i * 0.25;
+      if (ts < 2.2) sc = Math.max(sc, 1 - Math.min(1, Math.max(0, ts) / 2.2) ** 0.6);
+      s.scatter.value = sc;
+    });
 
     // Nieve
-    const fallSpeed = 0.35 + playing * (0.45 + 0.6 * e) + finale * 0.6;
-    fall += dt * fallSpeed;
+    fall += dt * (0.35 + playing * (0.45 + 0.6 * e) + finale * 0.6);
     snowU.uFall.value = fall;
     snowU.uWind.value = 0.25 * Math.sin(t * 0.07) + playing * 0.15 * Math.sin(b * Math.PI * 0.25);
 
-    // Cámara
+    // Cámara: alta, desde la derecha, con un leve vaivén
     const aspect = camera.aspect;
-    const dist = 10.8 * Math.max(1, 0.78 / aspect) - shared.uGlow.value * 0.15;
-    const orbit = 0.32 * Math.sin(t * 0.045) + 0.05 * playing * Math.sin(b * Math.PI / 8);
-    camera.position.set(Math.sin(orbit) * dist, 3.1 + 0.15 * Math.sin(t * 0.06), Math.cos(orbit) * dist);
-    camera.lookAt(0, 2.35, 0);
+    const dist = 17.5 * Math.max(1, 0.95 / aspect) - shared.uGlow.value * 0.2;
+    const az = CAM_AZ + 0.1 * Math.sin(t * 0.04) + 0.03 * playing * Math.sin((b * Math.PI) / 8);
+    const el = CAM_EL + 0.03 * Math.sin(t * 0.05);
+    const look = new THREE.Vector3(0, 2.4, 0);
+    camera.position.set(Math.sin(az) * Math.cos(el) * dist, look.y + Math.sin(el) * dist, Math.cos(az) * Math.cos(el) * dist);
+    camera.lookAt(look);
 
     renderer.render(scene, camera);
   };
   frame();
 
   return {
-    getStyle: () => style,
     dispose: () => {
       cancelAnimationFrame(raf);
       ro.disconnect();
