@@ -1,373 +1,10 @@
 import * as THREE from "three";
 import { currentBeat, currentProgress, hashString, music, type RGB } from "./store";
-
-// Colores tal cual (sin conversión lineal) para que coincidan con los hex
-THREE.ColorManagement.enabled = false;
-
-/* ------------------------------------------------------------------ */
-/*  Shaders                                                            */
-/* ------------------------------------------------------------------ */
-
-// Puntos "sólidos" (muñeco, árboles, suelo) con efecto de dispersión
-const SOLID_VERT = /* glsl */ `
-attribute vec3 aColor;
-attribute float aSize;
-attribute vec3 aRand;
-uniform float uTime;
-uniform float uProj;
-uniform float uScatter;
-uniform float uPixelRatio;
-uniform float uTwinkle;
-uniform vec3 uTint;
-uniform float uTintAmount;
-uniform float uGlow;
-varying vec3 vColor;
-varying float vAlpha;
-void main() {
-  float r = fract(sin(dot(aRand.xy, vec2(12.9898, 78.233))) * 43758.5453);
-  vec3 p = position;
-  float s = uScatter;
-  if (s > 0.001) {
-    vec3 dir = normalize(aRand + vec3(0.0001));
-    p += dir * s * (1.2 + 3.2 * r);
-    float ang = s * (1.5 + 3.0 * r);
-    float c = cos(ang), sn = sin(ang);
-    p.xz = vec2(c * p.x - sn * p.z, sn * p.x + c * p.z);
-    p.y += s * s * 1.8 * r;
-  }
-  vec4 mv = modelViewMatrix * vec4(p, 1.0);
-  gl_Position = projectionMatrix * mv;
-  float tw = 1.0 + uTwinkle * 0.5 * sin(uTime * (1.5 + 3.0 * r) + aRand.y * 30.0);
-  gl_PointSize = aSize * tw * uPixelRatio * (uProj / -mv.z) * (1.0 + uGlow * 0.3);
-  vec3 tinted = aColor * mix(vec3(1.0), uTint, uTintAmount);
-  vColor = tinted * (1.0 + uGlow * 0.35);
-  vAlpha = 1.0 - s * 0.55;
-}`;
-
-const SOLID_FRAG = /* glsl */ `
-uniform float uOpacity;
-varying vec3 vColor;
-varying float vAlpha;
-void main() {
-  float d = length(gl_PointCoord - 0.5);
-  if (d > 0.5) discard;
-  float a = smoothstep(0.5, 0.42, d);
-  if (a < 0.05) discard;
-  gl_FragColor = vec4(vColor, a * vAlpha * uOpacity);
-}`;
-
-// Luces (esferas del árbol, guirnalda, estrella, cielo): aditivas, con brillo
-// aIdx >= 0: esfera con persecución al ritmo · -1: cuenta dorada · -2: estrella · -3: aura · <= -100: cielo
-const LIGHT_VERT = /* glsl */ `
-attribute float aSize;
-attribute float aPal;
-attribute float aIdx;
-attribute float aBright;
-attribute vec3 aRand;
-uniform float uTime;
-uniform float uPixelRatio;
-uniform float uProj;
-uniform vec3 uP0;
-uniform vec3 uP1;
-uniform vec3 uP2;
-uniform float uBeat;
-uniform float uPlaying;
-uniform float uEnergy;
-varying vec3 vColor;
-varying float vAlpha;
-vec3 palette(float p) {
-  if (p < 0.5) return uP0;
-  if (p < 1.5) return uP1;
-  if (p < 2.5) return uP2;
-  if (p < 3.5) return vec3(1.0, 0.9, 0.66);  // blanco cálido
-  if (p < 4.5) return vec3(1.0, 0.82, 0.35);  // estrella
-  if (p < 5.5) return vec3(0.95, 0.72, 0.32); // cuentas doradas
-  if (p < 6.5) return vec3(1.0, 0.25, 0.25);  // rojo
-  if (p < 7.5) return vec3(0.3, 1.0, 0.45);   // verde
-  if (p < 8.5) return vec3(0.3, 0.75, 1.0);   // azul
-  return vec3(1.0, 0.45, 0.85);               // rosa
-}
-void main() {
-  vec4 mv = modelViewMatrix * vec4(position, 1.0);
-  gl_Position = projectionMatrix * mv;
-  // envolvente suave del beat: máxima en el golpe, sin saltos
-  float pulse = pow(0.5 + 0.5 * cos(6.2831853 * fract(uBeat)), 3.0) * uPlaying;
-  float tw = 0.7 + 0.3 * sin(uTime * (1.0 + aRand.x * 2.5) + aRand.y * 40.0);
-  float b = tw;
-  float sz = 1.0;
-  if (aIdx >= 0.0) {
-    // persecución: un tercio de las esferas se enciende en cada beat
-    // cada grupo de luces se enciende cada 3 beats y se apaga de forma gradual
-    float local = mod(uBeat - mod(aIdx, 3.0) + 0.04, 3.0);
-    float on = smoothstep(0.0, 0.08, local) * exp(-local * 2.2) * uPlaying;
-    b = 0.6 + 0.3 * tw + on * (0.9 + uEnergy);
-    sz = 1.0 + on * 0.7;
-  } else if (aIdx > -1.5) {
-    b = 0.6 + 0.4 * tw + pulse * 0.35;
-  } else if (aIdx > -2.5) {
-    b = 1.0 + pulse * (0.8 + uEnergy);
-    sz = 1.0 + pulse * 0.45;
-  } else if (aIdx > -3.5) {
-    b = 0.45 + pulse * 0.6;
-    sz = 1.0 + pulse * 0.25;
-  }
-  gl_PointSize = aSize * sz * uPixelRatio * (uProj / -mv.z);
-  vColor = palette(aPal) * b * aBright;
-  vAlpha = clamp(b * aBright, 0.0, 1.0);
-}`;
-
-const LIGHT_FRAG = /* glsl */ `
-varying vec3 vColor;
-varying float vAlpha;
-void main() {
-  float d = length(gl_PointCoord - 0.5) * 2.0;
-  if (d > 1.0) discard;
-  float core = smoothstep(0.45, 0.0, d);
-  float halo = pow(1.0 - d, 2.2) * 0.6;
-  gl_FragColor = vec4(vColor * (core + halo), (core + halo) * vAlpha);
-}`;
-
-// Suelo con onda expansiva en cada beat
-const GROUND_VERT = /* glsl */ `
-attribute vec3 aColor;
-attribute float aSize;
-uniform float uPixelRatio;
-uniform float uProj;
-uniform float uRippleR;
-uniform float uRippleAmp;
-uniform vec3 uRippleColor;
-varying vec3 vColor;
-varying float vAlpha;
-void main() {
-  vec3 p = position;
-  float r = length(p.xz);
-  float wave = uRippleAmp * exp(-pow((r - uRippleR) * 1.6, 2.0));
-  p.y += wave * 0.22;
-  vec4 mv = modelViewMatrix * vec4(p, 1.0);
-  gl_Position = projectionMatrix * mv;
-  gl_PointSize = aSize * uPixelRatio * (uProj / -mv.z) * (1.0 + wave * 0.9);
-  vColor = mix(aColor, uRippleColor * 1.4, clamp(wave, 0.0, 1.0));
-  vAlpha = smoothstep(17.0, 7.0, r);
-}`;
-
-// Nieve que cae
-const SNOW_VERT = /* glsl */ `
-attribute float aSize;
-attribute vec3 aRand;
-uniform float uTime;
-uniform float uProj;
-uniform float uFall;
-uniform float uWind;
-uniform float uPixelRatio;
-varying float vAlpha;
-void main() {
-  vec3 p = position;
-  float sp = 0.55 + 0.9 * aRand.x;
-  p.y = mod(p.y - uFall * sp, 15.0) - 0.5;
-  p.x += sin(uTime * (0.4 + aRand.y) + aRand.z * 20.0) * 0.35 + uWind * (15.0 - p.y) * 0.06;
-  vec4 mv = modelViewMatrix * vec4(p, 1.0);
-  gl_Position = projectionMatrix * mv;
-  gl_PointSize = aSize * uPixelRatio * (uProj / -mv.z);
-  vAlpha = smoothstep(-0.5, 1.0, p.y) * smoothstep(14.5, 12.0, p.y);
-}`;
-
-const SNOW_FRAG = /* glsl */ `
-varying float vAlpha;
-void main() {
-  float d = length(gl_PointCoord - 0.5) * 2.0;
-  if (d > 1.0) discard;
-  float a = pow(1.0 - d, 1.6);
-  gl_FragColor = vec4(vec3(0.92, 0.96, 1.0) * a, a * vAlpha * 0.9);
-}`;
-
-/* ------------------------------------------------------------------ */
-/*  Construcción de nubes de puntos                                    */
-/* ------------------------------------------------------------------ */
-
-const LIGHT_DIR = new THREE.Vector3(-0.5, 0.7, 0.6).normalize();
-const tmpV = new THREE.Vector3();
-
-class Dots {
-  static k = 1; // multiplicador de tamaño activo al construir cada grupo
-  pos: number[] = [];
-  col: number[] = [];
-  size: number[] = [];
-  rand: number[] = [];
-
-  add(p: THREE.Vector3, c: THREE.Color, s: number) {
-    this.pos.push(p.x, p.y, p.z);
-    this.col.push(c.r, c.g, c.b);
-    this.size.push(s * Dots.k);
-    // dirección aleatoria en la esfera (para dispersión y parpadeo)
-    const u = Math.random() * 2 - 1;
-    const a = Math.random() * Math.PI * 2;
-    const k = Math.sqrt(1 - u * u);
-    this.rand.push(Math.cos(a) * k, u, Math.sin(a) * k);
-  }
-
-  geometry() {
-    const g = new THREE.BufferGeometry();
-    g.setAttribute("position", new THREE.Float32BufferAttribute(this.pos, 3));
-    g.setAttribute("aColor", new THREE.Float32BufferAttribute(this.col, 3));
-    g.setAttribute("aSize", new THREE.Float32BufferAttribute(this.size, 1));
-    g.setAttribute("aRand", new THREE.Float32BufferAttribute(this.rand, 3));
-    return g;
-  }
-}
-
-// Sombreado horneado: la cara iluminada brilla más, da volumen a los puntos
-type Shader = (c: THREE.Color, n: THREE.Vector3, amb?: number) => THREE.Color;
-
-function shade(base: THREE.Color, normal: THREE.Vector3, amb = 0.42, L = LIGHT_DIR) {
-  const k = amb + (1 - amb) * Math.max(0, normal.dot(L));
-  return base.clone().multiplyScalar(k);
-}
-
-function sphere(d: Dots, center: THREE.Vector3, r: number, n: number, base: THREE.Color, size: number, sh: Shader = shade, vary = 0.08) {
-  const golden = Math.PI * (3 - Math.sqrt(5));
-  for (let i = 0; i < n; i++) {
-    const y = 1 - (i / (n - 1)) * 2;
-    const rad = Math.sqrt(1 - y * y);
-    const th = golden * i;
-    const nrm = new THREE.Vector3(Math.cos(th) * rad, y, Math.sin(th) * rad);
-    const rr = r * (1 - Math.random() * 0.05);
-    const c = base.clone().offsetHSL(0, 0, (Math.random() - 0.5) * vary);
-    d.add(tmpV.copy(nrm).multiplyScalar(rr).add(center), sh(c, nrm), size * (0.8 + Math.random() * 0.45));
-  }
-}
-
-function blob(d: Dots, center: THREE.Vector3, r: number, n: number, c: THREE.Color, size: number) {
-  for (let i = 0; i < n; i++) {
-    const v = new THREE.Vector3().randomDirection().multiplyScalar(r * Math.cbrt(Math.random()));
-    d.add(v.add(center), c, size);
-  }
-}
-
-function makeSolid(d: Dots, shared: Record<string, THREE.IUniform>, opts: { tint?: boolean; twinkle?: number; scatter?: THREE.IUniform } = {}) {
-  const uniforms = {
-    uTime: shared.uTime,
-    uPixelRatio: shared.uPixelRatio,
-    uProj: shared.uProj,
-    uGlow: shared.uGlow,
-    uScatter: opts.scatter ?? { value: 0 },
-    uTwinkle: { value: opts.twinkle ?? 0 },
-    uTint: { value: new THREE.Color(1, 1, 1) },
-    uTintAmount: { value: opts.tint ? 1 : 0 },
-    uOpacity: { value: 1 },
-  };
-  const mat = new THREE.ShaderMaterial({
-    vertexShader: SOLID_VERT,
-    fragmentShader: SOLID_FRAG,
-    uniforms,
-    transparent: true,
-    depthWrite: true,
-  });
-  const pts = new THREE.Points(d.geometry(), mat);
-  pts.frustumCulled = false;
-  return { pts, uniforms };
-}
-
-/* ------------------------------------------------------------------ */
-/*  Poses de baile                                                     */
-/* ------------------------------------------------------------------ */
-
-type Pose = {
-  x: number; y: number; rotY: number; rotZ: number; sq: number;
-  torsoX: number; torsoY: number; torsoZ: number;
-  headX: number; headY: number; headZ: number;
-  armL: number; armR: number; armLy: number; armRy: number; hat: number;
-};
-
-const ZERO: Pose = { x: 0, y: 0, rotY: 0, rotZ: 0, sq: 0, torsoX: 0, torsoY: 0, torsoZ: 0, headX: 0, headY: 0, headZ: 0, armL: 0.25, armR: 0.25, armLy: 0, armRy: 0, hat: 0 };
-const KEYS = Object.keys(ZERO) as (keyof Pose)[];
-
-function mixPose(a: Pose, b: Pose, t: number): Pose {
-  const o = { ...a };
-  for (const k of KEYS) o[k] = a[k] + (b[k] - a[k]) * t;
-  return o;
-}
-
-const TAU = Math.PI * 2;
-export const STYLE_NAMES = ["Balanceo", "Rebote", "Cabeceo", "Giro", "Saludo", "Twist"];
-
-function dancePose(style: number, b: number, e: number): Pose {
-  const ph = b * TAU;
-  const pulse = Math.pow(0.5 + 0.5 * Math.cos(TAU * b), 3); // suave, sin saltos
-  const half = Math.sin(ph / 2);
-  const p = { ...ZERO };
-  switch (style) {
-    case 0: // balanceo lateral
-      p.x = 0.28 * half * e;
-      p.rotZ = -0.09 * half * e;
-      p.torsoZ = 0.14 * Math.sin(ph / 2 + 0.7) * e;
-      p.headZ = 0.18 * Math.sin(ph / 2 + 1.3) * e;
-      p.armR = 0.3 + 0.7 * Math.max(0, half) * e;
-      p.armL = 0.3 + 0.7 * Math.max(0, -half) * e;
-      p.y = 0.07 * Math.abs(Math.sin(ph / 2)) * e;
-      p.sq = -0.04 * pulse * e;
-      break;
-    case 1: { // rebote
-      const j = 0.5 - 0.5 * Math.cos(TAU * b);
-      p.y = 0.32 * j * e;
-      p.sq = (-0.09 * pulse + 0.04 * j) * e;
-      p.armR = 0.2 + 1.0 * j * e;
-      p.armL = 0.2 + 1.0 * j * e;
-      p.headX = -0.12 * pulse * e;
-      p.hat = 0.18 * pulse * e;
-      break;
-    }
-    case 2: // cabeceo
-      p.headX = 0.28 * pulse * e - 0.04;
-      p.torsoX = 0.1 * pulse * e;
-      p.rotY = 0.3 * Math.sin(ph / 4) * e;
-      p.armR = 0.5 + 0.45 * Math.sin(ph) * e;
-      p.armL = 0.5 - 0.45 * Math.sin(ph) * e;
-      p.y = 0.05 * pulse * e;
-      p.hat = 0.12 * pulse * e;
-      break;
-    case 3: // giro
-      p.rotY = Math.sin(ph / 16) * 2.3 * e;
-      p.armR = 0.05 + 0.25 * Math.sin(ph) * e;
-      p.armL = 0.05 - 0.25 * Math.sin(ph) * e;
-      p.torsoY = 0.25 * Math.sin(ph / 2) * e;
-      p.y = 0.12 * pulse * e;
-      p.headZ = 0.1 * half * e;
-      break;
-    case 4: // saludo
-      p.armR = 1.25 + 0.4 * Math.sin(ph) * e;
-      p.armRy = 0.3 * Math.sin(ph) * e;
-      p.armL = 0.1 + 0.2 * Math.sin(ph / 2) * e;
-      p.headZ = 0.17 * half * e;
-      p.headY = 0.15 * Math.sin(ph / 4) * e;
-      p.rotZ = 0.05 * half * e;
-      p.y = 0.05 * pulse * e;
-      break;
-    case 5: // twist
-      p.torsoY = 0.5 * half * e;
-      p.headY = -0.35 * half * e;
-      p.rotY = -0.18 * half * e;
-      p.armR = 0.45 + 0.5 * Math.sin(ph / 2 + 1) * e;
-      p.armL = 0.45 - 0.5 * Math.sin(ph / 2 + 1) * e;
-      p.armRy = 0.4 * half * e;
-      p.armLy = -0.4 * half * e;
-      p.y = 0.08 * Math.abs(half) * e;
-      p.sq = -0.05 * pulse * e;
-      break;
-  }
-  return p;
-}
-
-function idlePose(t: number): Pose {
-  const p = { ...ZERO };
-  p.sq = 0.015 * Math.sin(t * 1.6);
-  p.headY = 0.4 * Math.sin(t * 0.21) * Math.sin(t * 0.13);
-  p.headZ = 0.06 * Math.sin(t * 0.37);
-  p.headX = 0.04 * Math.sin(t * 0.29);
-  p.torsoZ = 0.02 * Math.sin(t * 0.5);
-  p.armR = 0.18 + 0.06 * Math.sin(t * 0.9);
-  p.armL = 0.18 + 0.06 * Math.sin(t * 0.9 + 1.5);
-  return p;
-}
+import { blob, Dots, GROUND_VERT, LIGHT_FRAG, LIGHT_VERT, LightSet, makeSolid, shade, type Shader, SNOW_FRAG, SNOW_VERT, SOLID_FRAG, sphere, TAU } from "./dots";
+import { dancePose, idlePose, mixPose } from "./poses";
+import { buildProps } from "./props";
+import { Effects } from "./effects";
+import { view } from "./store";
 
 /* ------------------------------------------------------------------ */
 /*  Escena: ver createScene más abajo                                  */
@@ -414,7 +51,7 @@ export function createScene(container: HTMLElement, onSky: (top: string, bottom:
   container.appendChild(renderer.domElement);
 
   const scene = new THREE.Scene();
-  const camera = new THREE.PerspectiveCamera(40, 1, 0.1, 200);
+  const camera = new THREE.PerspectiveCamera(46, 1, 0.1, 240);
   scene.add(camera); // el cielo cuelga de la cámara
 
   const shared = { uTime: { value: 0 }, uPixelRatio: { value: dpr }, uGlow: { value: 0 }, uProj: { value: 1000 } };
@@ -426,6 +63,10 @@ export function createScene(container: HTMLElement, onSky: (top: string, bottom:
   const CAM_AZ = 0.42;
   const CAM_EL = 0.36;
   const camDirH = new THREE.Vector3(Math.sin(CAM_AZ), 0, Math.cos(CAM_AZ));
+  // Coordenadas "de pantalla" sobre el suelo: sx hacia la derecha de la vista, sz hacia el fondo
+  const scrRight = new THREE.Vector3(Math.cos(CAM_AZ), 0, -Math.sin(CAM_AZ));
+  const scrFwd = camDirH.clone().negate();
+  const scr = (sx: number, sz: number) => scrRight.clone().multiplyScalar(sx).addScaledVector(scrFwd, sz);
 
   /* ---------- Fábrica de muñecos ---------- */
   const makeSnowman = (o: SnowmanOpts): Snowman => {
@@ -663,10 +304,10 @@ export function createScene(container: HTMLElement, onSky: (top: string, bottom:
   };
 
   const snowmen = [
-    makeSnowman({ pos: new THREE.Vector3(-4.1, 0, -0.5), scale: 0.66, balls: 3, accessory: "tophat", scarf: true, arms: true, faceMix: 0.2 }),
-    makeSnowman({ pos: new THREE.Vector3(4.3, 0, -1.3), scale: 0.6, balls: 3, accessory: "beanie", scarf: false, arms: true, faceMix: 0.25 }),
-    makeSnowman({ pos: new THREE.Vector3(-2.6, 0, 3.7), scale: 0.62, balls: 2, accessory: "none", scarf: false, arms: true, faceMix: 0.55 }),
-    makeSnowman({ pos: new THREE.Vector3(2.9, 0, 3.5), scale: 0.66, balls: 2, accessory: "none", scarf: true, arms: false, faceMix: 0.15 }),
+    makeSnowman({ pos: scr(-4.7, 1.0), scale: 0.66, balls: 3, accessory: "tophat", scarf: true, arms: true, faceMix: 0.2 }),
+    makeSnowman({ pos: scr(4.6, 0.4), scale: 0.6, balls: 3, accessory: "beanie", scarf: false, arms: true, faceMix: 0.25 }),
+    makeSnowman({ pos: scr(-3.4, -2.9), scale: 0.62, balls: 2, accessory: "none", scarf: false, arms: true, faceMix: 0.55 }),
+    makeSnowman({ pos: scr(1.7, -4.2), scale: 0.66, balls: 2, accessory: "none", scarf: true, arms: false, faceMix: 0.15 }),
   ];
 
   /* ---------- Árbol ---------- */
@@ -727,15 +368,8 @@ export function createScene(container: HTMLElement, onSky: (top: string, bottom:
   scene.add(treeObj.pts);
 
   /* ---------- Luces ---------- */
-  const L = { pos: [] as number[], size: [] as number[], pal: [] as number[], idx: [] as number[], bright: [] as number[], rand: [] as number[] };
-  const addLight = (p: THREE.Vector3, size: number, pal: number, idx: number, bright = 1) => {
-    L.pos.push(p.x, p.y, p.z);
-    L.size.push(size * 0.3);
-    L.pal.push(pal);
-    L.idx.push(idx);
-    L.bright.push(bright);
-    L.rand.push(Math.random(), Math.random(), Math.random());
-  };
+  const L = new LightSet();
+  const addLight = (p: THREE.Vector3, size: number, pal: number, idx: number, bright = 1) => L.add(p, size, pal, idx, bright);
   // radio exterior del árbol a una altura dada
   const treeRadius = (y: number) => {
     let r = 0;
@@ -913,14 +547,18 @@ export function createScene(container: HTMLElement, onSky: (top: string, bottom:
     [228, 6.0, 2.5, 1],
     [322, 5.9, 2.4, -1],
   ];
-  canes.forEach(([deg, r, h, f], i) => cane(polar(deg, r), h, f, i));
+  void canes;
+  ([[-5.6, 4.0, 2.3, 1], [5.7, 4.2, 2.4, -1], [-5.4, -4.6, 2.2, 1], [5.0, -4.9, 2.3, -1]] as const).forEach(([sx, sz, h, f], i) => cane(scr(sx, sz), h, f, i));
 
   // Cadena de luces sobre la nieve que rodea toda la escena, pasando por los bastones
   for (let i = 0; i < 180; i++) {
     const a = (i / 180) * TAU;
-    const r = 5.75 + 0.2 * Math.sin(a * 4);
+    // elipse más ancha que profunda, de bastón a bastón
+    const rx = 6.6 + 0.2 * Math.sin(a * 4);
+    const rz = 5.2 + 0.2 * Math.sin(a * 4);
+    const ep = scr(Math.cos(a) * rx, Math.sin(a) * rz - 0.2);
     const lift = 0.12 + 0.1 * Math.abs(Math.sin(a * 8)); // pequeñas comba entre soportes
-    addLight(new THREE.Vector3(Math.cos(a) * r, lift, Math.sin(a) * r), 0.7, 6 + (i % 4), orn++, 1);
+    addLight(ep.setY(lift), 0.7, 6 + (i % 4), orn++, 1);
   }
   for (let i = 0; i < 30; i++) {
     // lucecitas cálidas esparcidas entre los regalos
@@ -930,6 +568,10 @@ export function createScene(container: HTMLElement, onSky: (top: string, bottom:
   }
   const decoObj = makeSolid(deco, shared, {});
   scene.add(decoObj.pts);
+
+  /* ---------- Escenografía lateral y tocadiscos ---------- */
+  L.next = orn;
+  const props = buildProps({ scene, shared, lights: L, scr, faceCam: CAM_AZ });
 
   const lightU = {
     uTime: shared.uTime,
@@ -942,46 +584,38 @@ export function createScene(container: HTMLElement, onSky: (top: string, bottom:
     uPlaying: { value: 0 },
     uEnergy: { value: 0.7 },
   };
+  // Aditivas que no tocan el canal alfa: el brillo se suma sin oscurecer el cielo
+  // (importante para los estilos que procesan la imagen)
+  const glowBlend = {
+    blending: THREE.CustomBlending,
+    blendEquation: THREE.AddEquation,
+    blendSrc: THREE.SrcAlphaFactor,
+    blendDst: THREE.OneFactor,
+    blendSrcAlpha: THREE.ZeroFactor,
+    blendDstAlpha: THREE.OneFactor,
+  } as const;
   const lightMat = new THREE.ShaderMaterial({
     vertexShader: LIGHT_VERT,
     fragmentShader: LIGHT_FRAG,
     uniforms: lightU,
     transparent: true,
     depthWrite: false,
-    blending: THREE.AdditiveBlending,
+    ...glowBlend,
   });
-  const lightPoints = (l: typeof L) => {
-    const g = new THREE.BufferGeometry();
-    g.setAttribute("position", new THREE.Float32BufferAttribute(l.pos, 3));
-    g.setAttribute("aSize", new THREE.Float32BufferAttribute(l.size, 1));
-    g.setAttribute("aPal", new THREE.Float32BufferAttribute(l.pal, 1));
-    g.setAttribute("aIdx", new THREE.Float32BufferAttribute(l.idx, 1));
-    g.setAttribute("aBright", new THREE.Float32BufferAttribute(l.bright, 1));
-    g.setAttribute("aRand", new THREE.Float32BufferAttribute(l.rand, 3));
-    const p = new THREE.Points(g, lightMat);
-    p.frustumCulled = false;
-    return p;
-  };
+  const lightPoints = (l: LightSet) => l.points(lightMat);
   scene.add(lightPoints(L));
 
   // Cielo: estrellas y luna en el fondo, pegadas a la cámara (franja superior)
-  const S = { pos: [] as number[], size: [] as number[], pal: [] as number[], idx: [] as number[], bright: [] as number[], rand: [] as number[] };
-  const addSky = (x: number, y: number, size: number, pal: number, bright: number) => {
-    S.pos.push(x, y, -60);
-    S.size.push(size * 0.3);
-    S.pal.push(pal);
-    S.idx.push(-100);
-    S.bright.push(bright);
-    S.rand.push(Math.random(), Math.random(), Math.random());
-  };
+  let S = new LightSet();
+  const addSky = (x: number, y: number, size: number, pal: number, bright: number) => S.add(new THREE.Vector3(x, y, -60), size, pal, -100, bright);
   for (let i = 0; i < 420; i++) {
     const y = 12 + Math.pow(Math.random(), 0.8) * 14;
     const big = Math.random() < 0.06;
-    addSky((Math.random() - 0.5) * 110, y, big ? 1.4 : 0.35 + Math.random() * 0.5, big ? [6, 8, 9, 4][i % 4] : 3, big ? 0.9 : 0.85);
+    addSky((Math.random() - 0.5) * 150, y, big ? 1.4 : 0.35 + Math.random() * 0.5, big ? [6, 8, 9, 4][i % 4] : 3, big ? 0.9 : 0.85);
   }
   camera.add(lightPoints(S));
   // luna creciente (objeto aparte para acomodarla según el ancho de pantalla)
-  S.pos = []; S.size = []; S.pal = []; S.idx = []; S.bright = []; S.rand = [];
+  S = new LightSet();
   const moon = { x: 0, y: 0, r: 2.8 };
   for (let i = 0; i < 520; i++) {
     const a = Math.random() * TAU;
@@ -998,15 +632,21 @@ export function createScene(container: HTMLElement, onSky: (top: string, bottom:
   /* ---------- Suelo ---------- */
   Dots.k = 0.3;
   const groundD = new Dots();
-  const step = 0.24;
-  for (let x = -22; x <= 22; x += step) {
-    for (let z = -22; z <= 22; z += step) {
+  const step = 0.26;
+  const glowPts = [{ pos: new THREE.Vector3(), strength: 1 }, ...props.glows];
+  for (let x = -30; x <= 30; x += step) {
+    for (let z = -30; z <= 30; z += step) {
       const px = x + (Math.random() - 0.5) * step * 0.9;
       const pz = z + (Math.random() - 0.5) * step * 0.9;
       const r = Math.hypot(px, pz);
-      if (r > 22) continue;
+      if (r > 30) continue;
       const y = 0.08 * Math.sin(px * 0.7) * Math.cos(pz * 0.6) + 0.04 * Math.sin(px * 1.9 + pz * 1.3) - 0.04;
-      const glow = Math.exp(-(r * r) / 18);
+      let glow = 0;
+      for (const g of glowPts) {
+        const dd = (px - g.pos.x) ** 2 + (pz - g.pos.z) ** 2;
+        glow += g.strength * Math.exp(-dd / (g === glowPts[0] ? 18 : 3.5));
+      }
+      glow = Math.min(1, glow);
       const c = C("#dfeaff").multiplyScalar(0.78 + 0.22 * Math.random()).lerp(WARM, glow * 0.6);
       groundD.add(new THREE.Vector3(px, y, pz), c, 0.1 + Math.random() * 0.05);
     }
@@ -1017,12 +657,13 @@ export function createScene(container: HTMLElement, onSky: (top: string, bottom:
     uRippleR: { value: 0 },
     uRippleAmp: { value: 0 },
     uRippleColor: { value: new THREE.Color(1, 1, 1) },
+    uOpacity: { value: 1 },
   };
   const ground = new THREE.Points(
     groundD.geometry(),
     new THREE.ShaderMaterial({
-      vertexShader: GROUND_VERT.replace("smoothstep(17.0, 7.0, r)", "smoothstep(22.0, 12.0, r)"),
-      fragmentShader: SOLID_FRAG.replace("uniform float uOpacity;", "const float uOpacity = 1.0;"),
+      vertexShader: GROUND_VERT.replace("smoothstep(17.0, 7.0, r)", "smoothstep(30.0, 18.0, r)"),
+      fragmentShader: SOLID_FRAG,
       uniforms: groundU,
       transparent: true,
       depthWrite: false,
@@ -1033,12 +674,12 @@ export function createScene(container: HTMLElement, onSky: (top: string, bottom:
 
   /* ---------- Nieve ---------- */
   const isSmall = Math.min(window.innerWidth, window.innerHeight) < 500;
-  const snowN = isSmall ? 1100 : 1700;
+  const snowN = isSmall ? 1400 : 2600;
   const sp: number[] = [];
   const ss: number[] = [];
   const sr: number[] = [];
   for (let i = 0; i < snowN; i++) {
-    sp.push((Math.random() - 0.5) * 32, Math.random() * 15, (Math.random() - 0.5) * 32);
+    sp.push((Math.random() - 0.5) * 44, Math.random() * 15, (Math.random() - 0.5) * 36);
     ss.push((0.07 + Math.random() * 0.12) * 0.32);
     sr.push(Math.random(), Math.random(), Math.random());
   }
@@ -1049,7 +690,7 @@ export function createScene(container: HTMLElement, onSky: (top: string, bottom:
   const snowU = { uTime: shared.uTime, uPixelRatio: shared.uPixelRatio, uProj: shared.uProj, uFall: { value: 0 }, uWind: { value: 0 } };
   const snow = new THREE.Points(
     snowGeo,
-    new THREE.ShaderMaterial({ vertexShader: SNOW_VERT, fragmentShader: SNOW_FRAG, uniforms: snowU, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending }),
+    new THREE.ShaderMaterial({ vertexShader: SNOW_VERT, fragmentShader: SNOW_FRAG, uniforms: snowU, transparent: true, depthWrite: false, ...glowBlend }),
   );
   snow.frustumCulled = false;
   scene.add(snow);
@@ -1082,16 +723,18 @@ export function createScene(container: HTMLElement, onSky: (top: string, bottom:
   let lastSky = "";
   let elapsed = 0;
 
+  const effects = new Effects(renderer, shared.uPixelRatio, shared.uTime);
   const resize = () => {
     const w = container.clientWidth;
     const h = container.clientHeight;
     renderer.setSize(w, h, false);
+    effects.setSize(w, h);
     camera.aspect = w / h;
     camera.updateProjectionMatrix();
     // píxeles por unidad de mundo a distancia 1: los puntos tienen tamaño real
     shared.uProj.value = h / (2 * Math.tan(THREE.MathUtils.degToRad(camera.fov / 2)));
     // a 60 de distancia: media altura visible ≈ 21.8
-    moonObj.position.set(Math.min(13, 21.8 * camera.aspect * 0.62), 15.5, 0);
+    moonObj.position.set(Math.min(16, 25.5 * camera.aspect * 0.58), 18, 0);
   };
   const ro = new ResizeObserver(resize);
   ro.observe(container);
@@ -1239,14 +882,18 @@ export function createScene(container: HTMLElement, onSky: (top: string, bottom:
 
     // Cámara: alta, desde la derecha, con un leve vaivén
     const aspect = camera.aspect;
-    const dist = 17.5 * Math.max(1, 1.08 / aspect) - shared.uGlow.value * 0.2;
-    const az = CAM_AZ + 0.1 * Math.sin(t * 0.04) + 0.03 * playing * Math.sin((b * Math.PI) / 8);
+    const dist = 19.5 * Math.max(1, 1.5 / aspect) - shared.uGlow.value * 0.2;
+    const az = CAM_AZ + 0.05 * Math.sin(t * 0.04) + 0.03 * playing * Math.sin((b * Math.PI) / 8);
     const el = CAM_EL + 0.03 * Math.sin(t * 0.05);
-    const look = new THREE.Vector3(0, 2.4, 0);
+    const look = scr(0, 2.2).setY(1.4);
     camera.position.set(Math.sin(az) * Math.cos(el) * dist, look.y + Math.sin(el) * dist, Math.cos(az) * Math.cos(el) * dist);
     camera.lookAt(look);
 
-    renderer.render(scene, camera);
+    // el neón solo dibuja contornos de objetos: el suelo casi desaparece
+    const gTarget = view.style === "neon" ? 0.1 : view.style === "semitono" ? 0.6 : 1;
+    groundU.uOpacity.value += (gTarget - groundU.uOpacity.value) * Math.min(1, dt * 6);
+    props.update(dt, t, Math.pow(0.5 + 0.5 * Math.cos(TAU * b), 3), playing);
+    effects.render(scene, camera, view.style, dpr);
   };
   frame();
 
@@ -1260,6 +907,7 @@ export function createScene(container: HTMLElement, onSky: (top: string, bottom:
           (o.material as THREE.Material).dispose();
         }
       });
+      effects.dispose();
       renderer.dispose();
       renderer.domElement.remove();
     },

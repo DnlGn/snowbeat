@@ -33,7 +33,17 @@ export const music = {
   energy: 0.7, // 0.4..1, estimado desde la portada
   palette: DEFAULT_PALETTE,
   trackChangedAt: -1e9,
+  cover: null as string | null, // URL de la portada actual
 };
+
+export type VisualStyle = "puntos" | "pixel" | "neon" | "semitono";
+export const STYLES: { id: VisualStyle; label: string }[] = [
+  { id: "puntos", label: "Puntos" },
+  { id: "pixel", label: "Pixel art" },
+  { id: "neon", label: "Neón" },
+  { id: "semitono", label: "Semitono" },
+];
+export const view = { style: "puntos" as VisualStyle };
 
 export function currentProgress(now = performance.now()) {
   const p = music.progressMs + (music.isPlaying ? now - music.progressAt : 0);

@@ -52,6 +52,7 @@ export function useNowPlaying(demo: boolean) {
         if (lastId.current) {
           lastId.current = "";
           music.trackId = "";
+          music.cover = null;
           setTrack(null);
         }
         return;
@@ -61,6 +62,7 @@ export function useNowPlaying(demo: boolean) {
       music.trackId = t.id;
       music.durationMs = t.durationMs;
       music.trackChangedAt = performance.now();
+      music.cover = t.cover;
       loadTempo(t.id);
       setTrack(t);
       const pal = t.cover ? await paletteFromImage(t.cover) : DEFAULT_PALETTE;
