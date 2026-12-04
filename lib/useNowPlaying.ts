@@ -3,7 +3,7 @@
 import { useEffect, useRef, useState } from "react";
 import { getNowPlaying, isLoggedIn, RateLimitError, type NowPlaying } from "./spotify";
 import { paletteFromImage } from "./palette";
-import { DEFAULT_PALETTE, loadTempo, music, type Status } from "./store";
+import { currentProgress, DEFAULT_PALETTE, loadTempo, music, type Status } from "./store";
 
 export type HudTrack = NonNullable<NowPlaying["track"]>;
 
@@ -71,10 +71,22 @@ export function useNowPlaying(demo: boolean) {
     };
 
     const apply = async (np: NowPlaying) => {
+      const sameTrack = !!np.track && np.track.id === lastId.current;
+      const wasPlaying = music.isPlaying;
       await onTrack(np.track);
-      music.isPlaying = np.isPlaying && !!np.track;
-      music.progressMs = np.progressMs;
-      music.progressAt = performance.now();
+      const now = performance.now();
+      const playingNow = np.isPlaying && !!np.track;
+      // Reloj suave: si la diferencia es pequeña (latencia de red), se corrige de a poco
+      // en vez de saltar; así el ritmo del muñeco no da tirones en cada consulta.
+      const local = currentProgress(now);
+      const drift = np.progressMs - local;
+      if (sameTrack && wasPlaying && playingNow && Math.abs(drift) < 1500) {
+        music.progressMs = local + drift * 0.2;
+      } else {
+        music.progressMs = np.progressMs;
+      }
+      music.progressAt = now;
+      music.isPlaying = playingNow;
       applyStatus(!np.track ? "idle" : np.isPlaying ? "playing" : "paused");
     };
 
