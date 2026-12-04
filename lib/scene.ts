@@ -4,6 +4,8 @@ import { blob, Dots, GROUND_VERT, LIGHT_FRAG, LIGHT_VERT, LightSet, makeSolid, s
 import { dancePose, idlePose, mixPose } from "./poses";
 import { buildProps } from "./props";
 import { Effects } from "./effects";
+import { buildNeon } from "./neonScene";
+import { buildSolid, type World } from "./solidScene";
 import { view } from "./store";
 
 /* ------------------------------------------------------------------ */
@@ -724,11 +726,25 @@ export function createScene(container: HTMLElement, onSky: (top: string, bottom:
   let elapsed = 0;
 
   const effects = new Effects(renderer, shared.uPixelRatio, shared.uTime);
+  // Escenarios propios de cada estilo (se crean la primera vez que se eligen)
+  const worlds: Partial<Record<"pixel" | "neon" | "semitono", World>> = {};
+  let cssW = 1;
+  let cssH = 1;
+  const getWorld = (st: "pixel" | "neon" | "semitono") => {
+    if (!worlds[st]) {
+      worlds[st] = st === "neon" ? buildNeon() : buildSolid(st === "pixel" ? "pixel" : "comic");
+      worlds[st]!.resize(cssW, cssH, dpr);
+    }
+    return worlds[st]!;
+  };
   const resize = () => {
     const w = container.clientWidth;
     const h = container.clientHeight;
     renderer.setSize(w, h, false);
     effects.setSize(w, h);
+    cssW = w;
+    cssH = h;
+    Object.values(worlds).forEach((wd) => wd?.resize(w, h, dpr));
     camera.aspect = w / h;
     camera.updateProjectionMatrix();
     // píxeles por unidad de mundo a distancia 1: los puntos tienen tamaño real
@@ -893,7 +909,13 @@ export function createScene(container: HTMLElement, onSky: (top: string, bottom:
     const gTarget = view.style === "neon" ? 0.1 : view.style === "semitono" ? 0.6 : 1;
     groundU.uOpacity.value += (gTarget - groundU.uOpacity.value) * Math.min(1, dt * 6);
     props.update(dt, t, Math.pow(0.5 + 0.5 * Math.cos(TAU * b), 3), playing);
-    effects.render(scene, camera, view.style, dpr);
+    if (view.style === "puntos") {
+      effects.render(scene, camera, "puntos", dpr);
+    } else {
+      const wd = getWorld(view.style);
+      wd.update({ t, dt, b, env: Math.pow(0.5 + 0.5 * Math.cos(TAU * b), 3), e, playing, pal });
+      wd.render(renderer);
+    }
   };
   frame();
 
@@ -908,6 +930,7 @@ export function createScene(container: HTMLElement, onSky: (top: string, bottom:
         }
       });
       effects.dispose();
+      Object.values(worlds).forEach((wd) => wd?.dispose());
       renderer.dispose();
       renderer.domElement.remove();
     },
